@@ -1,2 +1,4 @@
-status=unlocked
-reason=Pin static busybox source/version/path and sha256 before using the initramfs in M2.
+status=blocked
+busybox_path=missing
+cpio_path=missing
+reason=No static busybox or cpio was found in the current WSL environment; provide a static busybox and cpio before building the M2 initramfs archive.
