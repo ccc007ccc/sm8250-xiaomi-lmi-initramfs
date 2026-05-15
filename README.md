@@ -26,11 +26,16 @@ sm8250-xiaomi-lmi mainline initramfs reached
 
 ## 构建
 
-先准备静态 busybox，并记录到 `locks/busybox.lock`。然后运行：
+仓库内默认使用：
+
+- `tools/arm64-busybox/busybox`
+- `tools/host-cpio/cpio`
+
+然后运行：
 
 ```sh
-BUSYBOX=/path/to/static/busybox scripts/build-initramfs.sh
+scripts/build-initramfs.sh
 scripts/check-initramfs.sh
 ```
 
-默认拒绝动态链接 busybox；仅本地调试时可设置 `ALLOW_DYNAMIC_BUSYBOX=1`，但不能用于 M2 启动门禁。
+默认拒绝动态链接或非 arm64/aarch64 busybox；仅本地调试时可设置 `ALLOW_DYNAMIC_BUSYBOX=1` 或 `ALLOW_NON_AARCH64_BUSYBOX=1`，但不能用于 M2 启动门禁。

@@ -6,25 +6,43 @@ OUT_DIR=${1:-"$REPO_DIR/out"}
 ARCHIVE="$OUT_DIR/initramfs-sm8250-xiaomi-lmi.cpio.gz"
 MANIFEST="$OUT_DIR/initramfs-sm8250-xiaomi-lmi.manifest"
 BUSYBOX=${BUSYBOX:-}
+CPIO=${CPIO:-}
 
 need() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    printf 'missing required command: %s\n' "$1" >&2
-    exit 1
+  if printf '%s' "$1" | grep -q /; then
+    [ -x "$1" ] && return 0
+  elif command -v "$1" >/dev/null 2>&1; then
+    return 0
   fi
+  printf 'missing required command: %s\n' "$1" >&2
+  exit 1
 }
 
-for cmd in cpio gzip find sort install ln mkdir mktemp rm sha256sum wc file; do
+for cmd in gzip find sort install ln mkdir mktemp rm sha256sum wc file grep; do
   need "$cmd"
 done
 
-if [ -z "$BUSYBOX" ]; then
-  BUSYBOX=$(command -v busybox || true)
+if [ -z "$CPIO" ]; then
+  if [ -x "$REPO_DIR/tools/host-cpio/cpio" ]; then
+    CPIO="$REPO_DIR/tools/host-cpio/cpio"
+  else
+    CPIO=$(command -v cpio || true)
+  fi
 fi
+
+if [ -z "$BUSYBOX" ]; then
+  if [ -x "$REPO_DIR/tools/arm64-busybox/busybox" ]; then
+    BUSYBOX="$REPO_DIR/tools/arm64-busybox/busybox"
+  else
+    BUSYBOX=$(command -v busybox || true)
+  fi
+fi
+
+need "$CPIO"
 
 if [ -z "$BUSYBOX" ] || [ ! -x "$BUSYBOX" ]; then
   cat >&2 <<'EOF'
-Set BUSYBOX to an executable static busybox path, for example:
+Set BUSYBOX to an executable static arm64 busybox path, for example:
   BUSYBOX=/path/to/busybox scripts/build-initramfs.sh
 EOF
   exit 1
@@ -34,7 +52,12 @@ busybox_info=$(file -L "$BUSYBOX" 2>/dev/null || true)
 if ! printf '%s\n' "$busybox_info" | grep -qi 'statically linked'; then
   if [ "${ALLOW_DYNAMIC_BUSYBOX:-}" != "1" ]; then
     printf 'busybox is not reported as static: %s\n' "$busybox_info" >&2
-    printf 'Use a static busybox for M2, or set ALLOW_DYNAMIC_BUSYBOX=1 only for local archive tests.\n' >&2
+    exit 1
+  fi
+fi
+if ! printf '%s\n' "$busybox_info" | grep -Eqi 'ARM aarch64|aarch64'; then
+  if [ "${ALLOW_NON_AARCH64_BUSYBOX:-}" != "1" ]; then
+    printf 'busybox is not arm64/aarch64: %s\n' "$busybox_info" >&2
     exit 1
   fi
 fi
@@ -68,13 +91,14 @@ mknod -m 666 "$ROOT/dev/null" c 1 3 2>/dev/null || true
 
 (
   cd "$ROOT"
-  find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc --owner=0:0 2>"$OUT_DIR/cpio.log" | gzip -9 >"$ARCHIVE"
+  find . -print0 | LC_ALL=C sort -z | "$CPIO" --null -o --format=newc --owner=0:0 2>"$OUT_DIR/cpio.log" | gzip -9 >"$ARCHIVE"
 )
 
 {
   printf 'artifact=%s\n' "$ARCHIVE"
   printf 'busybox=%s\n' "$BUSYBOX"
   printf 'busybox_file=%s\n' "$busybox_info"
+  printf 'cpio=%s\n' "$CPIO"
   printf 'archive_sha256='
   sha256sum "$ARCHIVE" | cut -d' ' -f1
   printf 'archive_size='
