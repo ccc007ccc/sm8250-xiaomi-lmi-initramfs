@@ -1,0 +1,2 @@
+status=unlocked
+reason=Pin static busybox source/version/path and sha256 before using the initramfs in M2.

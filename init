@@ -1,0 +1,61 @@
+#!/bin/sh
+
+export PATH=/bin:/sbin
+
+/bin/busybox --install -s /bin 2>/dev/null || true
+
+mkdir -p /proc /sys /dev /run /tmp
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /sys/kernel/debug /sys/fs/pstore
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+
+if [ -e /dev/console ]; then
+  exec </dev/console >/dev/console 2>&1
+fi
+
+echo
+echo "sm8250-xiaomi-lmi mainline initramfs reached"
+echo
+printf 'cmdline: '
+cat /proc/cmdline 2>/dev/null || true
+echo
+printf 'uname: '
+uname -a 2>/dev/null || true
+echo
+
+if [ -r /proc/device-tree/model ]; then
+  printf 'dt model: '
+  tr -d '\000' </proc/device-tree/model 2>/dev/null || true
+  echo
+fi
+
+if [ -r /proc/device-tree/compatible ]; then
+  echo 'dt compatible:'
+  tr '\000' '\n' </proc/device-tree/compatible 2>/dev/null || true
+fi
+
+echo
+echo 'meminfo:'
+head -n 8 /proc/meminfo 2>/dev/null || true
+
+echo
+echo 'framebuffer devices:'
+ls -l /sys/class/graphics 2>/dev/null || true
+
+echo
+echo 'pstore entries:'
+ls -l /sys/fs/pstore 2>/dev/null || true
+
+echo
+echo 'initramfs will stay here for screen inspection.'
+
+while true; do
+  sleep 60
+  printf 'initramfs alive: '
+  cut -d' ' -f1 /proc/uptime 2>/dev/null || true
+  echo
+ done
