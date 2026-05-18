@@ -1,5 +1,6 @@
 out/*
 !out/.gitkeep
+local/
 *.tmp
 __pycache__/
 *.py[cod]

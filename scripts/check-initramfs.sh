@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ARCHIVE=${1:-"$REPO_DIR/out/initramfs-sm8250-xiaomi-lmi.cpio.gz"}
-BANNER='sm8250-xiaomi-lmi mainline initramfs reached'
+BANNER='LMI_MAINLINE M3n-ubuntu-acm'
 CPIO=${CPIO:-}
 
 need() {

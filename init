@@ -7,6 +7,9 @@ MARKER="LMI_MAINLINE M3n-ubuntu-acm"
 TMPLOG=/tmp/lmi-mainline-ubuntu.log
 ROOT_DEV=
 NEWROOT=/newroot
+PERSIST_MOUNT=/mnt/lmi-persist
+WLAN_MAC=
+BT_MAC=
 
 mkdir -p /proc /sys /dev /run /tmp /newroot /sys/kernel/debug /sys/kernel/config /sys/fs/pstore
 mount -t proc proc /proc 2>/dev/null || true
@@ -201,6 +204,137 @@ wait_for_root_partition() {
   return 1
 }
 
+find_part_by_name() {
+  PARTNAME="$1"
+  for UEvent in /sys/class/block/*/uevent; do
+    [ -r "$UEvent" ] || continue
+    grep -q "^PARTNAME=$PARTNAME$" "$UEvent" || continue
+    NAME=${UEvent%/uevent}
+    NAME=${NAME##*/}
+    ensure_block_node "$NAME" 2>/dev/null || return 1
+    echo "/dev/$NAME"
+    return 0
+  done
+  return 1
+}
+
+mount_persist() {
+  PERSIST_DEV=$(find_part_by_name persist 2>/dev/null || true)
+  [ -n "$PERSIST_DEV" ] || {
+    log_msg "wireless_identity_skip missing_persist_part"
+    return 1
+  }
+
+  mkdir -p "$PERSIST_MOUNT"
+  mountpoint -q "$PERSIST_MOUNT" || mount -t ext4 -o ro "$PERSIST_DEV" "$PERSIST_MOUNT" 2>/tmp/mount-persist.log || {
+    log_file mount_persist /tmp/mount-persist.log
+    return 1
+  }
+
+  return 0
+}
+
+format_mac() {
+  HEX="$1"
+  printf '%s:%s:%s:%s:%s:%s' \
+    "$(printf '%s' "$HEX" | cut -c1-2)" \
+    "$(printf '%s' "$HEX" | cut -c3-4)" \
+    "$(printf '%s' "$HEX" | cut -c5-6)" \
+    "$(printf '%s' "$HEX" | cut -c7-8)" \
+    "$(printf '%s' "$HEX" | cut -c9-10)" \
+    "$(printf '%s' "$HEX" | cut -c11-12)"
+}
+
+read_wlan_mac() {
+  MAC_FILE="$PERSIST_MOUNT/wlan_mac.bin"
+  [ -r "$MAC_FILE" ] || {
+    log_msg "wireless_identity_skip missing_wlan_mac_bin"
+    return 1
+  }
+
+  MAC_HEX=$(tr -d '\000\r\n' < "$MAC_FILE" | sed -n 's/.*=\([0-9A-Fa-f]\{12\}\).*/\1/p' | head -n 1 | tr 'A-F' 'a-f')
+  [ ${#MAC_HEX} -eq 12 ] || {
+    log_msg "wireless_identity_skip invalid_wlan_mac_bin"
+    return 1
+  }
+  [ "$MAC_HEX" != "000000000000" ] && [ "$MAC_HEX" != "ffffffffffff" ] || {
+    log_msg "wireless_identity_skip empty_wlan_mac_bin"
+    return 1
+  }
+
+  WLAN_MAC=$(format_mac "$MAC_HEX")
+  PREFIX=$(printf '%s' "$MAC_HEX" | cut -c1-10)
+  LAST_HEX=$(printf '%s' "$MAC_HEX" | cut -c11-12)
+  LAST=$((0x$LAST_HEX + 1))
+  [ "$LAST" -gt 255 ] && LAST=0
+  BT_HEX=$(printf '%s%02x' "$PREFIX" "$LAST")
+  BT_MAC=$(format_mac "$BT_HEX")
+  log_msg "wireless_identity wlan_mac=$WLAN_MAC bt_addr=$BT_MAC"
+}
+
+set_wifi_mac() {
+  [ -n "$WLAN_MAC" ] || return 1
+
+  I=0
+  while [ "$I" -lt 30 ]; do
+    for NETPATH in /sys/class/net/*; do
+      [ -e "$NETPATH/address" ] || continue
+      [ -d "$NETPATH/wireless" ] || [ -e "$NETPATH/phy80211" ] || continue
+      IFACE=${NETPATH##*/}
+      CUR=$(cat "$NETPATH/address" 2>/dev/null)
+      if [ "$CUR" != "$WLAN_MAC" ]; then
+        ip link set dev "$IFACE" down 2>/tmp/wifi-mac.log || true
+        ip link set dev "$IFACE" address "$WLAN_MAC" 2>/tmp/wifi-mac.log || {
+          log_file wifi_mac /tmp/wifi-mac.log
+          return 1
+        }
+      fi
+      log_msg "wifi_mac_ready iface=$IFACE addr=$(cat "$NETPATH/address" 2>/dev/null)"
+      return 0
+    done
+    sleep 1
+    I=$((I + 1))
+  done
+
+  log_msg "wifi_mac_skip missing_iface"
+  return 1
+}
+
+set_bt_addr() {
+  [ -n "$BT_MAC" ] || return 1
+  [ -x /bin/lmi-btmgmt-public-addr ] || {
+    log_msg "bt_addr_skip missing_helper"
+    return 1
+  }
+
+  I=0
+  while [ "$I" -lt 3 ]; do
+    if [ -e /sys/class/bluetooth/hci0 ]; then
+      /bin/lmi-btmgmt-public-addr "$BT_MAC" 0 >/tmp/bt-addr.log 2>&1 && {
+        log_msg "bt_addr_ready hci0=$BT_MAC"
+        return 0
+      }
+      grep -q 'failed: -110' /tmp/bt-addr.log 2>/dev/null || log_file bt_addr /tmp/bt-addr.log
+      log_msg "bt_addr_deferred hci0=$BT_MAC"
+      return 1
+    fi
+    sleep 1
+    I=$((I + 1))
+  done
+
+  log_msg "bt_addr_deferred missing_hci0"
+  return 1
+}
+
+configure_wireless_identity() {
+  mount_persist || return 0
+  if read_wlan_mac; then
+    set_wifi_mac || true
+    set_bt_addr || true
+  fi
+  umount "$PERSIST_MOUNT" 2>/dev/null || true
+}
+
 if [ -e /dev/console ]; then
   exec </dev/console >/dev/console 2>&1
 fi
@@ -234,6 +368,7 @@ log_cmd block_sda ls -l /sys/class/block/sda /sys/class/block/sda34 /sys/class/b
 wait_for_root_partition || fail_halt "root_partition_timeout"
 log_msg "root_partition_ready dev=$ROOT_DEV"
 log_cmd root_blkid blkid "$ROOT_DEV"
+configure_wireless_identity
 
 mount -t ext4 -o rw,noatime "$ROOT_DEV" "$NEWROOT" 2>/tmp/mount-root.log || {
   log_file mount_root /tmp/mount-root.log

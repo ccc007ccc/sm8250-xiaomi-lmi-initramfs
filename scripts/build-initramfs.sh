@@ -7,6 +7,9 @@ ARCHIVE="$OUT_DIR/initramfs-sm8250-xiaomi-lmi.cpio.gz"
 MANIFEST="$OUT_DIR/initramfs-sm8250-xiaomi-lmi.manifest"
 BUSYBOX=${BUSYBOX:-}
 CPIO=${CPIO:-}
+FIRMWARE_SRC_DIR=${FIRMWARE_SRC_DIR:-"$REPO_DIR/local/firmware"}
+BTMGMT_HELPER=${BTMGMT_HELPER:-}
+BTMGMT_CC=${BTMGMT_CC:-}
 
 need() {
   if printf '%s' "$1" | grep -q /; then
@@ -21,6 +24,24 @@ need() {
 for cmd in gzip find sort install ln mkdir mktemp rm sha256sum wc file grep; do
   need "$cmd"
 done
+
+if [ -z "$BTMGMT_HELPER" ]; then
+  if [ -z "$BTMGMT_CC" ]; then
+    if command -v aarch64-linux-android35-clang >/dev/null 2>&1; then
+      BTMGMT_CC=$(command -v aarch64-linux-android35-clang)
+    elif [ -x /home/ccc007/Android/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang ]; then
+      BTMGMT_CC=/home/ccc007/Android/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang
+    elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+      BTMGMT_CC=$(command -v aarch64-linux-gnu-gcc)
+    fi
+  fi
+  [ -n "$BTMGMT_CC" ] || {
+    printf 'missing aarch64 compiler for lmi-btmgmt-public-addr; set BTMGMT_CC or BTMGMT_HELPER\n' >&2
+    exit 1
+  }
+else
+  need "$BTMGMT_HELPER"
+fi
 
 if [ -z "$CPIO" ]; then
   if [ -x "$REPO_DIR/tools/host-cpio/cpio" ]; then
@@ -70,6 +91,7 @@ ROOT="$STAGE/root"
 mkdir -p \
   "$ROOT/bin" \
   "$ROOT/sbin" \
+  "$ROOT/lib/firmware" \
   "$ROOT/proc" \
   "$ROOT/sys" \
   "$ROOT/dev" \
@@ -82,9 +104,33 @@ mkdir -p \
 install -m 0755 "$REPO_DIR/init" "$ROOT/init"
 install -m 0755 "$BUSYBOX" "$ROOT/bin/busybox"
 
-for applet in sh mount umount cat echo uname sleep dmesg ls mkdir mknod grep sed awk ps cut head tail printf sync tr date blkid findfs readlink realpath stat df mountpoint setsid cttyhack switch_root chroot losetup reboot poweroff halt true false; do
+for applet in sh mount umount cat echo uname sleep dmesg ls mkdir mknod grep sed awk ps cut head tail printf sync tr date blkid findfs readlink realpath stat df mountpoint setsid cttyhack switch_root chroot losetup reboot poweroff halt true false ip; do
   ln -sf busybox "$ROOT/bin/$applet"
 done
+
+if [ -n "$BTMGMT_HELPER" ]; then
+  install -m 0755 "$BTMGMT_HELPER" "$ROOT/bin/lmi-btmgmt-public-addr"
+else
+  "$BTMGMT_CC" -Os -static -s -o "$ROOT/bin/lmi-btmgmt-public-addr" "$REPO_DIR/tools/lmi-btmgmt-public-addr.c"
+fi
+
+if [ -d "$FIRMWARE_SRC_DIR" ]; then
+  (
+    cd "$FIRMWARE_SRC_DIR"
+    find . -type f | LC_ALL=C sort
+  ) | while IFS= read -r REL; do
+    REL=${REL#./}
+    install -D -m 0644 "$FIRMWARE_SRC_DIR/$REL" "$ROOT/lib/firmware/$REL"
+  done
+
+  ATH11K_DIR="$ROOT/lib/firmware/ath11k/QCA6390/hw2.0"
+  if [ -e "$ATH11K_DIR/amss20.bin" ] && [ ! -e "$ATH11K_DIR/amss.bin" ]; then
+    install -m 0644 "$ATH11K_DIR/amss20.bin" "$ATH11K_DIR/amss.bin"
+  fi
+  if [ -e "$ATH11K_DIR/bdwlan.elf" ] && [ ! -e "$ATH11K_DIR/board.bin" ]; then
+    install -m 0644 "$ATH11K_DIR/bdwlan.elf" "$ATH11K_DIR/board.bin"
+  fi
+fi
 
 mknod -m 600 "$ROOT/dev/console" c 5 1 2>/dev/null || true
 mknod -m 666 "$ROOT/dev/null" c 1 3 2>/dev/null || true
@@ -103,6 +149,17 @@ mknod -m 666 "$ROOT/dev/null" c 1 3 2>/dev/null || true
   sha256sum "$ARCHIVE" | cut -d' ' -f1
   printf 'archive_size='
   wc -c <"$ARCHIVE"
+  printf 'firmware_source=%s\n' "$FIRMWARE_SRC_DIR"
+  if [ -d "$ROOT/lib/firmware" ]; then
+    (
+      cd "$ROOT/lib/firmware"
+      find . -type f | LC_ALL=C sort
+    ) | while IFS= read -r REL; do
+      REL=${REL#./}
+      printf 'firmware=%s %s ' "$REL" "$(wc -c <"$ROOT/lib/firmware/$REL")"
+      sha256sum "$ROOT/lib/firmware/$REL" | cut -d' ' -f1
+    done
+  fi
 } >"$MANIFEST"
 
 printf 'built %s\n' "$ARCHIVE"
