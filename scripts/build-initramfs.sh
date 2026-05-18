@@ -82,7 +82,7 @@ mkdir -p \
 install -m 0755 "$REPO_DIR/init" "$ROOT/init"
 install -m 0755 "$BUSYBOX" "$ROOT/bin/busybox"
 
-for applet in sh mount umount cat echo uname sleep dmesg ls mkdir mknod grep sed awk ps cut head tail printf sync tr date; do
+for applet in sh mount umount cat echo uname sleep dmesg ls mkdir mknod grep sed awk ps cut head tail printf sync tr date blkid findfs readlink realpath stat df mountpoint setsid cttyhack switch_root chroot losetup reboot poweroff halt true false; do
   ln -sf busybox "$ROOT/bin/$applet"
 done
 

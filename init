@@ -1,61 +1,255 @@
 #!/bin/sh
 
 export PATH=/bin:/sbin
-
 /bin/busybox --install -s /bin 2>/dev/null || true
 
-mkdir -p /proc /sys /dev /run /tmp
+MARKER="LMI_MAINLINE M3n-ubuntu-acm"
+TMPLOG=/tmp/lmi-mainline-ubuntu.log
+ROOT_DEV=
+NEWROOT=/newroot
+
+mkdir -p /proc /sys /dev /run /tmp /newroot /sys/kernel/debug /sys/kernel/config /sys/fs/pstore
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /dev/shm /sys/kernel/debug /sys/fs/pstore
+mkdir -p /dev/pts /dev/shm /sys/kernel/debug /sys/kernel/config /sys/fs/pstore
 mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /run 2>/dev/null || true
 mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+
+touch "$TMPLOG" 2>/dev/null || true
+
+log_msg() {
+  MSG="$MARKER $*"
+  echo "$MSG"
+  echo "<6>$MSG" > /dev/kmsg 2>/dev/null || true
+  echo "$MSG" > /dev/pmsg0 2>/dev/null || true
+  echo "$MSG" >> "$TMPLOG" 2>/dev/null || true
+}
+
+log_file() {
+  LABEL="$1"
+  FILE="$2"
+  if [ -r "$FILE" ]; then
+    while IFS= read -r LINE; do
+      log_msg "$LABEL $LINE"
+    done < "$FILE"
+  else
+    log_msg "$LABEL missing=$FILE"
+  fi
+}
+
+log_cmd() {
+  LABEL="$1"
+  shift
+  log_msg "$LABEL begin"
+  "$@" 2>&1 | while IFS= read -r LINE; do
+    log_msg "$LABEL $LINE"
+  done
+  log_msg "$LABEL end"
+}
+
+setup_acm_gadget() {
+  I=0
+  UDC=
+  while [ "$I" -lt 20 ]; do
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+    [ -n "$UDC" ] && break
+    sleep 1
+    I=$((I + 1))
+  done
+
+  if [ -z "$UDC" ]; then
+    log_msg "acm_gadget_skip no_udc"
+    return 1
+  fi
+
+  G=/sys/kernel/config/usb_gadget/lmi_ubuntu
+  mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/acm.usb0" 2>/dev/null || {
+    log_msg "acm_gadget_mkdir_failed"
+    return 1
+  }
+
+  echo 0x1d6b > "$G/idVendor" 2>/dev/null || true
+  echo 0x0104 > "$G/idProduct" 2>/dev/null || true
+  echo 0x0200 > "$G/bcdUSB" 2>/dev/null || true
+  echo 0x0100 > "$G/bcdDevice" 2>/dev/null || true
+  echo 0x02 > "$G/bDeviceClass" 2>/dev/null || true
+  echo 0x00 > "$G/bDeviceSubClass" 2>/dev/null || true
+  echo 0x00 > "$G/bDeviceProtocol" 2>/dev/null || true
+  echo 11525f89 > "$G/strings/0x409/serialnumber" 2>/dev/null || true
+  echo lmi > "$G/strings/0x409/manufacturer" 2>/dev/null || true
+  echo "LMI Ubuntu ACM" > "$G/strings/0x409/product" 2>/dev/null || true
+  echo "ACM serial" > "$G/configs/c.1/strings/0x409/configuration" 2>/dev/null || true
+  ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" 2>/dev/null || true
+
+  echo "$UDC" > "$G/UDC" 2>/tmp/acm-udc-bind.err || {
+    log_msg "acm_gadget_bind_failed udc=$UDC err=$(cat /tmp/acm-udc-bind.err 2>/dev/null)"
+    return 1
+  }
+  log_msg "acm_gadget_bound udc=$UDC vid=1d6b pid=0104"
+
+  I=0
+  while [ "$I" -lt 10 ]; do
+    if [ -e /dev/ttyGS0 ]; then
+      log_msg "acm_tty_ready dev=/dev/ttyGS0"
+      return 0
+    fi
+    sleep 1
+    I=$((I + 1))
+  done
+
+  log_msg "acm_tty_missing"
+  return 1
+}
+
+fail_halt() {
+  log_msg "FAILED $*"
+  log_cmd mounts cat /proc/mounts
+  log_cmd blkid blkid
+  log_cmd blockdevs ls -l /dev/sda /dev/sda34 /dev/sda35
+  log_cmd key_dmesg sh -c "dmesg | grep -E 'ufshcd|sda3[45]|sda|linuxroot|ubuntu-rootfs|ext4|VFS|switch_root|error|fail|warn' | tail -n 160"
+  sync
+  log_msg "dropping_to_initramfs_shell"
+  if [ -e /dev/ttyGS0 ]; then
+    log_msg "starting_ttyGS0_rescue_shell"
+    setsid sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1 &
+  fi
+  setsid cttyhack sh || true
+  while true; do
+    sleep 60
+    log_msg "halted_after_failure"
+  done
+}
+
+cmdline_has() {
+  grep -qw "$1" /proc/cmdline 2>/dev/null
+}
+
+ensure_block_node() {
+  NAME="$1"
+  DEVPATH="/sys/class/block/$NAME/dev"
+  [ -e "/dev/$NAME" ] && return 0
+  [ -r "$DEVPATH" ] || return 1
+  MAJMIN=$(cat "$DEVPATH" 2>/dev/null)
+  MAJ=${MAJMIN%:*}
+  MIN=${MAJMIN#*:}
+  [ -n "$MAJ" ] && [ -n "$MIN" ] || return 1
+  mknod "/dev/$NAME" b "$MAJ" "$MIN" 2>/dev/null || true
+  [ -e "/dev/$NAME" ]
+}
+
+root_candidate_has_label() {
+  DEV="$1"
+  [ -b "$DEV" ] || return 1
+  blkid "$DEV" > /tmp/root-candidate.blkid 2>/dev/null || return 1
+  grep -q 'LABEL="ubuntu-rootfs"' /tmp/root-candidate.blkid
+}
+
+root_candidate_has_partname() {
+  DEV="$1"
+  NAME=${DEV##*/}
+  [ -r "/sys/class/block/$NAME/uevent" ] || return 1
+  grep -q '^PARTNAME=linuxroot$' "/sys/class/block/$NAME/uevent"
+}
+
+choose_root_dev() {
+  FOUND=$(findfs LABEL=ubuntu-rootfs 2>/dev/null || true)
+  if [ -n "$FOUND" ] && [ -b "$FOUND" ]; then
+    ROOT_DEV="$FOUND"
+    return 0
+  fi
+
+  for DEV in /dev/sda34 /dev/sda35; do
+    if root_candidate_has_label "$DEV"; then
+      ROOT_DEV="$DEV"
+      return 0
+    fi
+  done
+
+  for DEV in /dev/sda34 /dev/sda35; do
+    if root_candidate_has_partname "$DEV"; then
+      ROOT_DEV="$DEV"
+      return 0
+    fi
+  done
+
+  for DEV in /dev/sda34 /dev/sda35; do
+    if [ -b "$DEV" ]; then
+      ROOT_DEV="$DEV"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+wait_for_root_partition() {
+  I=0
+  while [ "$I" -lt 60 ]; do
+    ensure_block_node sda 2>/dev/null || true
+    ensure_block_node sda34 2>/dev/null || true
+    ensure_block_node sda35 2>/dev/null || true
+    if choose_root_dev; then
+      return 0
+    fi
+    sleep 1
+    I=$((I + 1))
+  done
+  return 1
+}
 
 if [ -e /dev/console ]; then
   exec </dev/console >/dev/console 2>&1
 fi
 
-echo
-echo "sm8250-xiaomi-lmi mainline initramfs reached"
-echo
-printf 'cmdline: '
-cat /proc/cmdline 2>/dev/null || true
-echo
-printf 'uname: '
-uname -a 2>/dev/null || true
-echo
+log_msg "initramfs_reached"
+log_file cmdline /proc/cmdline
+log_cmd uname uname -a
 
 if [ -r /proc/device-tree/model ]; then
-  printf 'dt model: '
-  tr -d '\000' </proc/device-tree/model 2>/dev/null || true
-  echo
+  MODEL=$(tr -d '\000' < /proc/device-tree/model 2>/dev/null)
+  log_msg "dt_model=$MODEL"
 fi
 
 if [ -r /proc/device-tree/compatible ]; then
-  echo 'dt compatible:'
-  tr '\000' '\n' </proc/device-tree/compatible 2>/dev/null || true
+  log_msg "dt_compatible begin"
+  tr '\000' '\n' < /proc/device-tree/compatible 2>/tmp/dt-compatible.log | while IFS= read -r LINE; do
+    log_msg "dt_compatible $LINE"
+  done
+  log_file dt_compatible_err /tmp/dt-compatible.log
+  log_msg "dt_compatible end"
 fi
 
-echo
-echo 'meminfo:'
-head -n 8 /proc/meminfo 2>/dev/null || true
+setup_acm_gadget || true
 
-echo
-echo 'framebuffer devices:'
-ls -l /sys/class/graphics 2>/dev/null || true
+if cmdline_has lmi.stage=initramfs-shell; then
+  fail_halt "requested_initramfs_shell"
+fi
 
-echo
-echo 'pstore entries:'
-ls -l /sys/fs/pstore 2>/dev/null || true
+log_cmd block_sda ls -l /sys/class/block/sda /sys/class/block/sda34 /sys/class/block/sda35
 
-echo
-echo 'initramfs will stay here for screen inspection.'
+wait_for_root_partition || fail_halt "root_partition_timeout"
+log_msg "root_partition_ready dev=$ROOT_DEV"
+log_cmd root_blkid blkid "$ROOT_DEV"
 
-while true; do
-  sleep 60
-  printf 'initramfs alive: '
-  cut -d' ' -f1 /proc/uptime 2>/dev/null || true
-  echo
- done
+mount -t ext4 -o rw,noatime "$ROOT_DEV" "$NEWROOT" 2>/tmp/mount-root.log || {
+  log_file mount_root /tmp/mount-root.log
+  fail_halt "mount_root_failed dev=$ROOT_DEV"
+}
+
+[ -x "$NEWROOT/sbin/init" ] || fail_halt "missing_newroot_sbin_init"
+
+mkdir -p "$NEWROOT/proc" "$NEWROOT/sys" "$NEWROOT/dev" "$NEWROOT/run" "$NEWROOT/tmp"
+mount --move /proc "$NEWROOT/proc" || fail_halt "move_proc_failed"
+mount --move /sys "$NEWROOT/sys" || fail_halt "move_sys_failed"
+mount --move /dev "$NEWROOT/dev" || fail_halt "move_dev_failed"
+mount --move /run "$NEWROOT/run" || mount -t tmpfs tmpfs "$NEWROOT/run" || fail_halt "move_run_failed"
+
+log_msg "switch_root_begin root=$ROOT_DEV init=/sbin/init"
+sync
+exec switch_root "$NEWROOT" /sbin/init
+
+fail_halt "switch_root_returned"
