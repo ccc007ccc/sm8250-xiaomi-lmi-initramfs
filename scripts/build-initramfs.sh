@@ -194,13 +194,24 @@ if [ -d "$FIRMWARE_SRC_DIR" ]; then
   fi
 fi
 
-mknod -m 600 "$ROOT/dev/console" c 5 1 2>/dev/null || true
-mknod -m 666 "$ROOT/dev/null" c 1 3 2>/dev/null || true
+if [ "$EUID" -eq 0 ]; then
+  mknod -m 600 "$ROOT/dev/console" c 5 1 2>/dev/null || true
+  mknod -m 666 "$ROOT/dev/null" c 1 3 2>/dev/null || true
 
-(
-  cd "$ROOT"
-  find . -print0 | LC_ALL=C sort -z | "$CPIO" --null -o --format=newc --owner=0:0 2>"$OUT_DIR/cpio.log" | gzip -9 >"$ARCHIVE"
-)
+  (
+    cd "$ROOT"
+    find . -print0 | LC_ALL=C sort -z | "$CPIO" --null -o --format=newc --owner=0:0 2>"$OUT_DIR/cpio.log" | gzip -9 >"$ARCHIVE"
+  )
+else
+  need fakeroot
+  fakeroot -- sh -c '
+    set -e
+    mknod -m 600 "$1/dev/console" c 5 1 2>/dev/null || true
+    mknod -m 666 "$1/dev/null" c 1 3 2>/dev/null || true
+    cd "$1"
+    find . -print0 | LC_ALL=C sort -z | "$2" --null -o --format=newc --owner=0:0 2>"$3" | gzip -9 >"$4"
+  ' sh "$ROOT" "$CPIO" "$OUT_DIR/cpio.log" "$ARCHIVE"
+fi
 
 {
   printf 'artifact=%s\n' "$ARCHIVE"

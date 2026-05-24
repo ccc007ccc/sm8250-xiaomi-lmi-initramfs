@@ -154,6 +154,17 @@ setup_acm_gadget() {
   return 1
 }
 
+teardown_acm_gadget() {
+  G=/sys/kernel/config/usb_gadget/lmi_ubuntu
+  [ -d "$G" ] || return 0
+
+  echo "" > "$G/UDC" 2>/tmp/acm-udc-unbind.err || {
+    log_msg "acm_gadget_unbind_failed err=$(cat /tmp/acm-udc-unbind.err 2>/dev/null)"
+    return 1
+  }
+  log_msg "acm_gadget_unbound"
+}
+
 fail_halt() {
   log_msg "FAILED $*"
   log_cmd mounts cat /proc/mounts
@@ -1102,6 +1113,8 @@ mount_selected_root || {
 stage_runtime_firmware
 
 [ -e "$NEWROOT/sbin/init" ] || [ -L "$NEWROOT/sbin/init" ] || fail_halt "missing_newroot_sbin_init"
+
+teardown_acm_gadget || true
 
 mkdir -p "$NEWROOT/proc" "$NEWROOT/sys" "$NEWROOT/dev" "$NEWROOT/run" "$NEWROOT/tmp"
 mount --move /proc "$NEWROOT/proc" || fail_halt "move_proc_failed"
