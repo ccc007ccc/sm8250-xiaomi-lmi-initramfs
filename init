@@ -785,7 +785,7 @@ select_root_from_candidates() {
   DEFAULT=${PREFERRED_INDEX:-1}
   log_msg "root_candidates count=$COUNT actions=$ACTION_COUNT default=$DEFAULT"
 
-  if [ "$COUNT" -eq 1 ] || cmdline_has lmi.menu=0 || cmdline_has lmi.nomenu || [ ! -x /bin/lmi-key-wait ]; then
+  if cmdline_has lmi.menu=0 || cmdline_has lmi.nomenu || [ ! -x /bin/lmi-key-wait ]; then
     SELECTED=$DEFAULT
   else
     SELECTED=$(boot_menu_select "$DEFAULT" "$TOTAL_COUNT")
