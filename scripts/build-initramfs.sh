@@ -10,6 +10,12 @@ CPIO=${CPIO:-}
 FIRMWARE_SRC_DIR=${FIRMWARE_SRC_DIR:-"$REPO_DIR/local/firmware"}
 BTMGMT_HELPER=${BTMGMT_HELPER:-}
 BTMGMT_CC=${BTMGMT_CC:-}
+KEYWAIT_HELPER=${KEYWAIT_HELPER:-}
+KEYWAIT_CC=${KEYWAIT_CC:-}
+BLKID_HELPER=${BLKID_HELPER:-}
+BLKID_CC=${BLKID_CC:-}
+REBOOT_HELPER=${REBOOT_HELPER:-}
+REBOOT_CC=${REBOOT_CC:-}
 
 need() {
   if printf '%s' "$1" | grep -q /; then
@@ -25,22 +31,57 @@ for cmd in gzip find sort install ln mkdir mktemp rm sha256sum wc file grep; do
   need "$cmd"
 done
 
-if [ -z "$BTMGMT_HELPER" ]; then
-  if [ -z "$BTMGMT_CC" ]; then
-    if command -v aarch64-linux-android35-clang >/dev/null 2>&1; then
-      BTMGMT_CC=$(command -v aarch64-linux-android35-clang)
-    elif [ -x /home/ccc007/Android/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang ]; then
-      BTMGMT_CC=/home/ccc007/Android/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang
-    elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
-      BTMGMT_CC=$(command -v aarch64-linux-gnu-gcc)
-    fi
+find_aarch64_cc() {
+  if command -v aarch64-linux-android35-clang >/dev/null 2>&1; then
+    command -v aarch64-linux-android35-clang
+  elif [ -x /home/ccc007/Android/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang ]; then
+    printf '%s\n' /home/ccc007/Android/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang
+  elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    command -v aarch64-linux-gnu-gcc
   fi
+}
+
+if [ -z "$BTMGMT_HELPER" ]; then
+  [ -n "$BTMGMT_CC" ] || BTMGMT_CC=$(find_aarch64_cc || true)
   [ -n "$BTMGMT_CC" ] || {
     printf 'missing aarch64 compiler for lmi-btmgmt-public-addr; set BTMGMT_CC or BTMGMT_HELPER\n' >&2
     exit 1
   }
 else
   need "$BTMGMT_HELPER"
+fi
+
+if [ -z "$KEYWAIT_HELPER" ]; then
+  [ -n "$KEYWAIT_CC" ] || KEYWAIT_CC=${BTMGMT_CC:-}
+  [ -n "$KEYWAIT_CC" ] || KEYWAIT_CC=$(find_aarch64_cc || true)
+  [ -n "$KEYWAIT_CC" ] || {
+    printf 'missing aarch64 compiler for lmi-key-wait; set KEYWAIT_CC or KEYWAIT_HELPER\n' >&2
+    exit 1
+  }
+else
+  need "$KEYWAIT_HELPER"
+fi
+
+if [ -z "$BLKID_HELPER" ]; then
+  [ -n "$BLKID_CC" ] || BLKID_CC=${KEYWAIT_CC:-${BTMGMT_CC:-}}
+  [ -n "$BLKID_CC" ] || BLKID_CC=$(find_aarch64_cc || true)
+  [ -n "$BLKID_CC" ] || {
+    printf 'missing aarch64 compiler for lmi-blkid; set BLKID_CC or BLKID_HELPER\n' >&2
+    exit 1
+  }
+else
+  need "$BLKID_HELPER"
+fi
+
+if [ -z "$REBOOT_HELPER" ]; then
+  [ -n "$REBOOT_CC" ] || REBOOT_CC=${BLKID_CC:-${KEYWAIT_CC:-${BTMGMT_CC:-}}}
+  [ -n "$REBOOT_CC" ] || REBOOT_CC=$(find_aarch64_cc || true)
+  [ -n "$REBOOT_CC" ] || {
+    printf 'missing aarch64 compiler for lmi-reboot-mode; set REBOOT_CC or REBOOT_HELPER\n' >&2
+    exit 1
+  }
+else
+  need "$REBOOT_HELPER"
 fi
 
 if [ -z "$CPIO" ]; then
@@ -95,6 +136,7 @@ mkdir -p \
   "$ROOT/proc" \
   "$ROOT/sys" \
   "$ROOT/dev" \
+  "$ROOT/dev/input" \
   "$ROOT/run" \
   "$ROOT/tmp" \
   "$ROOT/mnt" \
@@ -112,6 +154,26 @@ if [ -n "$BTMGMT_HELPER" ]; then
   install -m 0755 "$BTMGMT_HELPER" "$ROOT/bin/lmi-btmgmt-public-addr"
 else
   "$BTMGMT_CC" -Os -static -s -o "$ROOT/bin/lmi-btmgmt-public-addr" "$REPO_DIR/tools/lmi-btmgmt-public-addr.c"
+fi
+
+if [ -n "$KEYWAIT_HELPER" ]; then
+  install -m 0755 "$KEYWAIT_HELPER" "$ROOT/bin/lmi-key-wait"
+else
+  "$KEYWAIT_CC" -Os -static -s -o "$ROOT/bin/lmi-key-wait" "$REPO_DIR/tools/lmi-key-wait.c"
+fi
+
+if [ -n "$BLKID_HELPER" ]; then
+  install -m 0755 "$BLKID_HELPER" "$ROOT/bin/lmi-blkid"
+else
+  "$BLKID_CC" -Os -static -s -o "$ROOT/bin/lmi-blkid" "$REPO_DIR/tools/lmi-blkid.c"
+fi
+ln -sf lmi-blkid "$ROOT/bin/blkid"
+ln -sf lmi-blkid "$ROOT/bin/findfs"
+
+if [ -n "$REBOOT_HELPER" ]; then
+  install -m 0755 "$REBOOT_HELPER" "$ROOT/bin/lmi-reboot-mode"
+else
+  "$REBOOT_CC" -Os -static -s -o "$ROOT/bin/lmi-reboot-mode" "$REPO_DIR/tools/lmi-reboot-mode.c"
 fi
 
 if [ -d "$FIRMWARE_SRC_DIR" ]; then

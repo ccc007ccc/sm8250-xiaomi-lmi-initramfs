@@ -2,10 +2,23 @@
 
 export PATH=/bin:/sbin
 /bin/busybox --install -s /bin 2>/dev/null || true
+[ -x /bin/lmi-blkid ] && ln -sf lmi-blkid /bin/blkid 2>/dev/null || true
+[ -x /bin/lmi-blkid ] && ln -sf lmi-blkid /bin/findfs 2>/dev/null || true
 
 MARKER="LMI_MAINLINE M3n-ubuntu-acm"
 TMPLOG=/tmp/lmi-mainline-ubuntu.log
 ROOT_DEV=
+ROOT_LABEL=ubuntu-rootfs
+ROOT_STRICT=0
+ROOT_SPEC=
+ROOT_DEV_HINT=
+ROOT_FSTYPE=
+ROOT_SUBDIR=.
+ROOT_NAME=
+ROOT_LIST=/tmp/lmi-rootfs-list
+NEXT_BOOT_VALUE=
+NEXT_BOOT_PATH=lmi/next-root
+MENU_TIMEOUT_MS=3000
 NEWROOT=/newroot
 PERSIST_MOUNT=/mnt/lmi-persist
 WLAN_MAC=
@@ -52,6 +65,39 @@ log_cmd() {
     log_msg "$LABEL $LINE"
   done
   log_msg "$LABEL end"
+}
+
+stage_runtime_firmware() {
+  SRC=/lib/firmware
+  DST=/run/firmware
+  STAGED=0
+
+  for REL in qca/htbtfw20.tlv qca/htnv20.bin; do
+    if [ ! -r "$SRC/$REL" ]; then
+      log_msg "firmware_stage_skip missing=$SRC/$REL"
+      continue
+    fi
+
+    mkdir -p "$DST/${REL%/*}" 2>/tmp/firmware-stage.log || {
+      log_file firmware_stage /tmp/firmware-stage.log
+      continue
+    }
+
+    if cat "$SRC/$REL" > "$DST/$REL" 2>/tmp/firmware-stage.log; then
+      log_msg "firmware_staged rel=$REL dst=$DST/$REL"
+      STAGED=1
+    else
+      log_file firmware_stage /tmp/firmware-stage.log
+    fi
+  done
+
+  if [ "$STAGED" = 1 ] && [ -w /sys/module/firmware_class/parameters/path ]; then
+    if echo "$DST" > /sys/module/firmware_class/parameters/path 2>/tmp/firmware-path.log; then
+      log_msg "firmware_path_set path=$DST"
+    else
+      log_file firmware_path /tmp/firmware-path.log
+    fi
+  fi
 }
 
 setup_acm_gadget() {
@@ -111,9 +157,9 @@ setup_acm_gadget() {
 fail_halt() {
   log_msg "FAILED $*"
   log_cmd mounts cat /proc/mounts
-  log_cmd blkid blkid
+  log_cmd blkid /bin/lmi-blkid /dev/sda34 /dev/sda35
   log_cmd blockdevs ls -l /dev/sda /dev/sda34 /dev/sda35
-  log_cmd key_dmesg sh -c "dmesg | grep -E 'ufshcd|sda3[45]|sda|linuxroot|ubuntu-rootfs|ext4|VFS|switch_root|error|fail|warn' | tail -n 160"
+  log_cmd key_dmesg sh -c "dmesg | grep -E 'ufshcd|sda3[45]|sda|linuxroot|ubuntu-rootfs|fedora-rootfs|ext4|VFS|switch_root|error|fail|warn' | tail -n 160"
   sync
   log_msg "dropping_to_initramfs_shell"
   if [ -e /dev/ttyGS0 ]; then
@@ -131,6 +177,58 @@ cmdline_has() {
   grep -qw "$1" /proc/cmdline 2>/dev/null
 }
 
+cmdline_value() {
+  KEY="$1"
+  for ARG in $(cat /proc/cmdline 2>/dev/null); do
+    case "$ARG" in
+      "$KEY"=*)
+        printf '%s\n' "${ARG#*=}"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+select_root_policy() {
+  PROFILE=$(cmdline_value lmi.profile || true)
+  LMI_ROOT_LABEL=$(cmdline_value lmi.root_label || true)
+  ROOT_ARG=$(cmdline_value root || true)
+
+  ROOT_LABEL=ubuntu-rootfs
+  ROOT_SPEC=
+  ROOT_DEV_HINT=
+  ROOT_STRICT=0
+
+  if [ "$PROFILE" = release ]; then
+    ROOT_LABEL=fedora-rootfs
+  fi
+
+  if [ -n "$LMI_ROOT_LABEL" ]; then
+    ROOT_LABEL="$LMI_ROOT_LABEL"
+    ROOT_STRICT=1
+  fi
+
+  case "$ROOT_ARG" in
+    LABEL=*)
+      ROOT_LABEL=${ROOT_ARG#LABEL=}
+      ROOT_SPEC="$ROOT_ARG"
+      ROOT_STRICT=1
+      ;;
+    UUID=*|PARTUUID=*)
+      ROOT_LABEL=
+      ROOT_SPEC="$ROOT_ARG"
+      ROOT_STRICT=1
+      ;;
+    /dev/*)
+      ROOT_DEV_HINT="$ROOT_ARG"
+      ROOT_STRICT=1
+      ;;
+  esac
+
+  log_msg "root_policy profile=${PROFILE:-debug} label=${ROOT_LABEL:-none} spec=${ROOT_SPEC:-none} dev_hint=${ROOT_DEV_HINT:-none} strict=$ROOT_STRICT"
+}
+
 ensure_block_node() {
   NAME="$1"
   DEVPATH="/sys/class/block/$NAME/dev"
@@ -144,11 +242,611 @@ ensure_block_node() {
   [ -e "/dev/$NAME" ]
 }
 
+ensure_all_block_nodes() {
+  for DEVPATH in /sys/class/block/*; do
+    [ -e "$DEVPATH" ] || continue
+    ensure_block_node "${DEVPATH##*/}" 2>/dev/null || true
+  done
+}
+
+blkid_field() {
+  DEV="$1"
+  FIELD="$2"
+  /bin/lmi-blkid "$DEV" 2>/dev/null | sed -n "s/.*[[:space:]]$FIELD=\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
+os_release_value() {
+  FILE="$1"
+  KEY="$2"
+  sed -n "s/^$KEY=//p" "$FILE" 2>/dev/null | head -n 1 | sed 's/^\"//;s/\"$//'
+}
+
+rootfs_display_name() {
+  BASE="$1"
+  NAME=$(os_release_value "$BASE/etc/os-release" PRETTY_NAME)
+  [ -n "$NAME" ] || NAME=$(os_release_value "$BASE/etc/os-release" NAME)
+  [ -n "$NAME" ] || NAME="Linux rootfs"
+  printf '%s\n' "$NAME" | tr '|' '/'
+}
+
+root_candidate_allowed() {
+  DEV="$1"
+  LABEL="$2"
+  UUID="$3"
+  PARTUUID="$4"
+  PARTLABEL="$5"
+  [ "$ROOT_STRICT" = 1 ] || return 0
+
+  if [ -n "$ROOT_DEV_HINT" ]; then
+    [ "$DEV" = "$ROOT_DEV_HINT" ]
+    return $?
+  fi
+
+  case "$ROOT_SPEC" in
+    LABEL=*) [ "$LABEL" = "${ROOT_SPEC#LABEL=}" ]; return $? ;;
+    UUID=*) [ "$UUID" = "${ROOT_SPEC#UUID=}" ]; return $? ;;
+    PARTUUID=*) [ "$PARTUUID" = "${ROOT_SPEC#PARTUUID=}" ]; return $? ;;
+  esac
+
+  [ -n "$ROOT_LABEL" ] && [ "$LABEL" = "$ROOT_LABEL" ]
+}
+
+probe_root_candidate() {
+  DEV="$1"
+  NAME=${DEV##*/}
+  [ -e "/sys/class/block/$NAME/partition" ] || return 1
+
+  FSTYPE=$(blkid_field "$DEV" TYPE)
+  case "$FSTYPE" in
+    ext2|ext3|ext4|btrfs|xfs) ;;
+    *)
+      case "$DEV" in
+        /dev/sda34|/dev/sda35) log_msg "probe_root_skip dev=$DEV fstype=${FSTYPE:-none}" ;;
+      esac
+      return 1
+      ;;
+  esac
+
+  SCAN_MOUNT=/mnt/lmi-scan
+  mkdir -p "$SCAN_MOUNT"
+  umount "$SCAN_MOUNT" 2>/dev/null || true
+  mount -t "$FSTYPE" -o ro "$DEV" "$SCAN_MOUNT" 2>/tmp/probe-root.log || {
+    log_msg "probe_root_mount_failed dev=$DEV fstype=$FSTYPE err=$(cat /tmp/probe-root.log 2>/dev/null)"
+    return 1
+  }
+
+  for REL in . root @root @; do
+    if [ "$REL" = . ]; then
+      CANDIDATE="$SCAN_MOUNT"
+    else
+      CANDIDATE="$SCAN_MOUNT/$REL"
+    fi
+
+    if [ -r "$CANDIDATE/etc/os-release" ] && { [ -e "$CANDIDATE/sbin/init" ] || [ -L "$CANDIDATE/sbin/init" ]; }; then
+      LABEL=$(blkid_field "$DEV" LABEL)
+      UUID=$(blkid_field "$DEV" UUID)
+      PARTUUID=$(blkid_field "$DEV" PARTUUID)
+      PARTLABEL=$(blkid_field "$DEV" PARTLABEL)
+      DISPLAY_NAME=$(rootfs_display_name "$CANDIDATE")
+      if ! root_candidate_allowed "$DEV" "$LABEL" "$UUID" "$PARTUUID" "$PARTLABEL"; then
+        log_msg "probe_root_skip_strict dev=$DEV label=${LABEL:-none} partlabel=${PARTLABEL:-none}"
+        umount "$SCAN_MOUNT" 2>/dev/null || true
+        return 1
+      fi
+      printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$DEV" "$LABEL" "$UUID" "$PARTUUID" "$PARTLABEL" "$FSTYPE" "$REL" "$DISPLAY_NAME" >> "$ROOT_LIST"
+      umount "$SCAN_MOUNT" 2>/dev/null || true
+      return 0
+    fi
+  done
+
+  case "$DEV" in
+    /dev/sda34|/dev/sda35)
+      OS_RELEASE=no
+      SBIN_INIT=no
+      [ -r "$SCAN_MOUNT/etc/os-release" ] && OS_RELEASE=yes
+      { [ -e "$SCAN_MOUNT/sbin/init" ] || [ -L "$SCAN_MOUNT/sbin/init" ]; } && SBIN_INIT=yes
+      log_msg "probe_root_signature_missing dev=$DEV fstype=$FSTYPE os_release=$OS_RELEASE sbin_init=$SBIN_INIT"
+      ;;
+  esac
+
+  umount "$SCAN_MOUNT" 2>/dev/null || true
+  return 1
+}
+
+discover_rootfs_candidates() {
+  : > "$ROOT_LIST"
+  for DEVPATH in /sys/class/block/*; do
+    [ -e "$DEVPATH" ] || continue
+    DEV="/dev/${DEVPATH##*/}"
+    [ -b "$DEV" ] || continue
+    probe_root_candidate "$DEV" || true
+  done
+}
+
+candidate_count() {
+  wc -l < "$ROOT_LIST" 2>/dev/null | tr -d ' '
+}
+
+maintenance_count() {
+  printf '3\n'
+}
+
+maintenance_key() {
+  case "$1" in
+    1) printf 'recovery\n' ;;
+    2) printf 'fastbootd\n' ;;
+    3) printf 'bootloader\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+maintenance_title() {
+  case "$1" in
+    recovery) printf 'Recovery\n' ;;
+    fastbootd) printf 'Fastbootd\n' ;;
+    bootloader) printf 'Bootloader Fastboot\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+maintenance_detail() {
+  case "$1" in
+    recovery) printf 'Android recovery\n' ;;
+    fastbootd) printf 'userspace fastboot\n' ;;
+    bootloader) printf 'bootloader mode\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+candidate_matches_token() {
+  TOKEN="$1"
+  [ -n "$TOKEN" ] || return 1
+  case "$TOKEN" in
+    LABEL=*) [ "$C_LABEL" = "${TOKEN#LABEL=}" ] ;;
+    UUID=*) [ "$C_UUID" = "${TOKEN#UUID=}" ] ;;
+    PARTUUID=*) [ "$C_PARTUUID" = "${TOKEN#PARTUUID=}" ] ;;
+    PARTLABEL=*) [ "$C_PARTLABEL" = "${TOKEN#PARTLABEL=}" ] ;;
+    /dev/*) [ "$C_DEV" = "$TOKEN" ] ;;
+    *) [ "$C_LABEL" = "$TOKEN" ] || [ "$C_PARTLABEL" = "$TOKEN" ] || [ "$C_NAME" = "$TOKEN" ] ;;
+  esac
+}
+
+find_candidate_index() {
+  TOKEN="$1"
+  COUNT=$(candidate_count)
+  case "$TOKEN" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$TOKEN" -ge 1 ] 2>/dev/null && [ "$TOKEN" -le "$COUNT" ] 2>/dev/null; then
+        printf '%s\n' "$TOKEN"
+        return 0
+      fi
+      ;;
+  esac
+
+  IDX=1
+  while IFS='|' read -r C_DEV C_LABEL C_UUID C_PARTUUID C_PARTLABEL C_FSTYPE C_SUBDIR C_NAME; do
+    if candidate_matches_token "$TOKEN"; then
+      printf '%s\n' "$IDX"
+      return 0
+    fi
+    IDX=$((IDX + 1))
+  done < "$ROOT_LIST"
+  return 1
+}
+
+set_selected_candidate() {
+  IDX="$1"
+  LINE=$(sed -n "${IDX}p" "$ROOT_LIST" 2>/dev/null)
+  [ -n "$LINE" ] || return 1
+  IFS='|' read -r ROOT_DEV ROOT_LABEL ROOT_UUID ROOT_PARTUUID ROOT_PARTLABEL ROOT_FSTYPE ROOT_SUBDIR ROOT_NAME <<EOF
+$LINE
+EOF
+  [ -n "$ROOT_SUBDIR" ] || ROOT_SUBDIR=.
+  return 0
+}
+
+read_next_boot_marker() {
+  NEXT_BOOT_VALUE=
+  PERSIST_DEV=$(find_part_by_name persist 2>/dev/null || true)
+  [ -n "$PERSIST_DEV" ] || return 0
+
+  mkdir -p "$PERSIST_MOUNT"
+  umount "$PERSIST_MOUNT" 2>/dev/null || true
+  mount -t ext4 -o ro "$PERSIST_DEV" "$PERSIST_MOUNT" 2>/tmp/next-boot-persist.log || return 0
+  if [ -r "$PERSIST_MOUNT/$NEXT_BOOT_PATH" ]; then
+    NEXT_BOOT_VALUE=$(sed -n '/[^[:space:]]/{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}' "$PERSIST_MOUNT/$NEXT_BOOT_PATH" 2>/dev/null)
+  fi
+  umount "$PERSIST_MOUNT" 2>/dev/null || true
+
+  [ -n "$NEXT_BOOT_VALUE" ] || return 0
+  mount -t ext4 -o rw,noatime "$PERSIST_DEV" "$PERSIST_MOUNT" 2>/tmp/next-boot-persist.log || {
+    log_msg "next_boot_marker_read value=$NEXT_BOOT_VALUE clear=failed"
+    return 0
+  }
+  rm -f "$PERSIST_MOUNT/$NEXT_BOOT_PATH" 2>/dev/null || true
+  sync
+  umount "$PERSIST_MOUNT" 2>/dev/null || true
+  log_msg "next_boot_marker_read value=$NEXT_BOOT_VALUE clear=done"
+}
+
+preferred_candidate_index() {
+  PREFERRED_INDEX=1
+  read_next_boot_marker
+  if [ -n "$NEXT_BOOT_VALUE" ]; then
+    MATCH=$(find_candidate_index "$NEXT_BOOT_VALUE" 2>/dev/null || true)
+    if [ -n "$MATCH" ]; then
+      PREFERRED_INDEX=$MATCH
+      return 0
+    fi
+    log_msg "next_boot_marker_no_match value=$NEXT_BOOT_VALUE"
+  fi
+
+  if [ -n "$ROOT_DEV_HINT" ]; then
+    MATCH=$(find_candidate_index "$ROOT_DEV_HINT" 2>/dev/null || true)
+    [ -n "$MATCH" ] && { PREFERRED_INDEX=$MATCH; return 0; }
+  fi
+  if [ -n "$ROOT_SPEC" ]; then
+    MATCH=$(find_candidate_index "$ROOT_SPEC" 2>/dev/null || true)
+    [ -n "$MATCH" ] && { PREFERRED_INDEX=$MATCH; return 0; }
+  fi
+  if [ -n "$ROOT_LABEL" ]; then
+    MATCH=$(find_candidate_index "LABEL=$ROOT_LABEL" 2>/dev/null || true)
+    [ -n "$MATCH" ] && { PREFERRED_INDEX=$MATCH; return 0; }
+  fi
+}
+
+MENU_CONTENT_WIDTH=80
+MENU_MARGIN=''
+MENU_BORDER='+----------------------------------------------------------------------------------+'
+
+repeat_char() {
+  CHAR="$1"
+  COUNT="$2"
+  OUT=''
+
+  while [ "$COUNT" -gt 0 ] 2>/dev/null; do
+    OUT="$OUT$CHAR"
+    COUNT=$((COUNT - 1))
+  done
+
+  printf '%s' "$OUT"
+}
+
+menu_font_width() {
+  FONT_W=16
+
+  for ARG in $(cat /proc/cmdline 2>/dev/null); do
+    case "$ARG" in
+      fbcon=font:TER16x32*) FONT_W=16 ;;
+      fbcon=font:TER14x28*) FONT_W=14 ;;
+      fbcon=font:TER12x22*) FONT_W=12 ;;
+      fbcon=font:VGA8x16*|fbcon=font:8x16*) FONT_W=8 ;;
+    esac
+  done
+
+  printf '%s\n' "$FONT_W"
+}
+
+menu_font_height() {
+  FONT_H=32
+
+  for ARG in $(cat /proc/cmdline 2>/dev/null); do
+    case "$ARG" in
+      fbcon=font:TER16x32*) FONT_H=32 ;;
+      fbcon=font:TER14x28*) FONT_H=28 ;;
+      fbcon=font:TER12x22*) FONT_H=22 ;;
+      fbcon=font:VGA8x16*|fbcon=font:8x16*) FONT_H=16 ;;
+    esac
+  done
+
+  printf '%s\n' "$FONT_H"
+}
+
+menu_fb_rotate_swaps_axes() {
+  for ARG in $(cat /proc/cmdline 2>/dev/null); do
+    case "$ARG" in
+      fbcon=rotate:1|fbcon=rotate:3) return 0 ;;
+    esac
+  done
+
+  return 1
+}
+
+menu_fb_width() {
+  FB_WIDTH=
+  FB_HEIGHT=
+
+  if [ -r /sys/class/graphics/fb0/virtual_size ]; then
+    FB_SIZE=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)
+    FB_WIDTH=${FB_SIZE%,*}
+    FB_HEIGHT=${FB_SIZE#*,}
+  fi
+
+  if menu_fb_rotate_swaps_axes; then
+    FB_WIDTH=$FB_HEIGHT
+  fi
+
+  case "$FB_WIDTH" in
+    ''|*[!0-9]*) FB_WIDTH=1080 ;;
+  esac
+
+  printf '%s\n' "$FB_WIDTH"
+}
+
+menu_fb_height() {
+  FB_WIDTH=
+  FB_HEIGHT=
+
+  if [ -r /sys/class/graphics/fb0/virtual_size ]; then
+    FB_SIZE=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)
+    FB_WIDTH=${FB_SIZE%,*}
+    FB_HEIGHT=${FB_SIZE#*,}
+  fi
+
+  if menu_fb_rotate_swaps_axes; then
+    FB_HEIGHT=$FB_WIDTH
+  fi
+
+  case "$FB_HEIGHT" in
+    ''|*[!0-9]*) FB_HEIGHT=1080 ;;
+  esac
+
+  printf '%s\n' "$FB_HEIGHT"
+}
+
+init_menu_layout() {
+  FONT_W=$(menu_font_width)
+  FB_WIDTH=$(menu_fb_width)
+  COLS=$((FB_WIDTH / FONT_W))
+
+  [ "$COLS" -ge 48 ] 2>/dev/null || COLS=67
+
+  MENU_CONTENT_WIDTH=$((COLS - 6))
+  [ "$MENU_CONTENT_WIDTH" -gt 104 ] && MENU_CONTENT_WIDTH=104
+  [ "$MENU_CONTENT_WIDTH" -lt 44 ] && MENU_CONTENT_WIDTH=44
+
+  MENU_TOTAL_WIDTH=$((MENU_CONTENT_WIDTH + 4))
+  MENU_MARGIN_COLS=$(((COLS - MENU_TOTAL_WIDTH) / 2))
+  [ "$MENU_MARGIN_COLS" -lt 0 ] && MENU_MARGIN_COLS=0
+
+  MENU_MARGIN=$(repeat_char ' ' "$MENU_MARGIN_COLS")
+  MENU_BORDER="+$(repeat_char '-' $((MENU_CONTENT_WIDTH + 2)))+"
+}
+
+menu_box_line() {
+  printf '%s%s\n' "$MENU_MARGIN" "$MENU_BORDER"
+}
+
+menu_text_line() {
+  FORMAT="%s| %-${MENU_CONTENT_WIDTH}.${MENU_CONTENT_WIDTH}s |\n"
+  printf "$FORMAT" "$MENU_MARGIN" "$1"
+}
+
+menu_center_line() {
+  TEXT="$1"
+  LEN=${#TEXT}
+  PAD=$(((MENU_CONTENT_WIDTH - LEN) / 2))
+  [ "$PAD" -lt 0 ] && PAD=0
+  menu_text_line "$(repeat_char ' ' "$PAD")$TEXT"
+}
+
+menu_screen_rows() {
+  FONT_H=$(menu_font_height)
+  FB_HEIGHT=$(menu_fb_height)
+  ROWS=$((FB_HEIGHT / FONT_H))
+
+  [ "$ROWS" -ge 20 ] 2>/dev/null || ROWS=33
+  printf '%s\n' "$ROWS"
+}
+
+menu_top_padding() {
+  CONTENT_ROWS="$1"
+  SCREEN_ROWS=$(menu_screen_rows)
+  PAD=$(((SCREEN_ROWS - CONTENT_ROWS) / 2))
+  [ "$PAD" -lt 2 ] && PAD=2
+
+  while [ "$PAD" -gt 0 ] 2>/dev/null; do
+    printf '\n'
+    PAD=$((PAD - 1))
+  done
+}
+
+print_menu_row() {
+  IDX="$1"
+  SELECTED="$2"
+  TITLE="$3"
+  DETAIL="$4"
+  MARK=' '
+  [ "$IDX" -eq "$SELECTED" ] && MARK='>'
+  TEXT="$TITLE"
+  [ -n "$DETAIL" ] && TEXT="$TEXT  [$DETAIL]"
+  ROW=$(printf '%s %2d. %s' "$MARK" "$IDX" "$TEXT")
+  menu_text_line "$ROW"
+}
+
+draw_boot_menu() {
+  SELECTED="$1"
+  AUTO_BOOT=${2:-1}
+  ROOT_COUNT=$(candidate_count)
+  ACTION_COUNT=$(maintenance_count)
+  TIMEOUT_SEC=$(( (MENU_TIMEOUT_MS + 999) / 1000 ))
+
+  init_menu_layout
+
+  MENU_ROWS=$((12 + ROOT_COUNT + ACTION_COUNT))
+  printf '\033[2J\033[H'
+  menu_top_padding "$MENU_ROWS"
+  menu_box_line
+  menu_center_line 'LMI Boot Menu'
+  menu_box_line
+  menu_center_line 'Installed Systems'
+  menu_text_line ''
+
+  IDX=1
+  while IFS='|' read -r C_DEV C_LABEL C_UUID C_PARTUUID C_PARTLABEL C_FSTYPE C_SUBDIR C_NAME; do
+    EXTRA=$C_LABEL
+    [ -n "$EXTRA" ] || EXTRA=$C_PARTLABEL
+    [ -n "$EXTRA" ] && EXTRA="$EXTRA $C_DEV" || EXTRA="$C_DEV"
+    print_menu_row "$IDX" "$SELECTED" "$C_NAME" "$EXTRA"
+    IDX=$((IDX + 1))
+  done < "$ROOT_LIST"
+
+  menu_text_line ''
+  menu_center_line 'Maintenance Tools'
+  menu_text_line ''
+  ACTION_IDX=1
+  while [ "$ACTION_IDX" -le "$ACTION_COUNT" ]; do
+    ACTION=$(maintenance_key "$ACTION_IDX")
+    TITLE=$(maintenance_title "$ACTION")
+    DETAIL=$(maintenance_detail "$ACTION")
+    print_menu_row "$IDX" "$SELECTED" "$TITLE" "$DETAIL"
+    IDX=$((IDX + 1))
+    ACTION_IDX=$((ACTION_IDX + 1))
+  done
+
+  menu_box_line
+  menu_center_line 'Volume +/-: select    Power: boot'
+  if [ "$AUTO_BOOT" = 1 ]; then
+    menu_center_line "Auto boot in ${TIMEOUT_SEC}s"
+  else
+    menu_center_line 'Auto boot paused; press Power to boot'
+  fi
+  menu_box_line
+}
+
+boot_menu_select() {
+  SELECTED="$1"
+  COUNT="$2"
+  AUTO_BOOT=1
+  while true; do
+    draw_boot_menu "$SELECTED" "$AUTO_BOOT" >/dev/console 2>&1
+    if [ "$AUTO_BOOT" = 1 ]; then
+      KEY=$(/bin/lmi-key-wait "$MENU_TIMEOUT_MS" 2>/dev/null || printf 'timeout\n')
+    else
+      KEY=$(/bin/lmi-key-wait -1 2>/dev/null || printf 'timeout\n')
+    fi
+    case "$KEY" in
+      up)
+        AUTO_BOOT=0
+        SELECTED=$((SELECTED - 1))
+        [ "$SELECTED" -lt 1 ] && SELECTED=$COUNT
+        ;;
+      down)
+        AUTO_BOOT=0
+        SELECTED=$((SELECTED + 1))
+        [ "$SELECTED" -gt "$COUNT" ] && SELECTED=1
+        ;;
+      power)
+        printf '%s\n' "$SELECTED"
+        return 0
+        ;;
+      timeout)
+        if [ "$AUTO_BOOT" = 1 ]; then
+          printf '%s\n' "$SELECTED"
+          return 0
+        fi
+        ;;
+    esac
+  done
+}
+
+run_menu_action() {
+  ACTION="$1"
+  TITLE=$(maintenance_title "$ACTION" 2>/dev/null || printf '%s\n' "$ACTION")
+  log_msg "boot_menu_action action=$ACTION title=$TITLE"
+  init_menu_layout
+  {
+    printf '\033[2J\033[H'
+    menu_top_padding 5
+    menu_box_line
+    menu_center_line 'LMI Boot Menu'
+    menu_box_line
+    menu_center_line "Rebooting to: $TITLE"
+    menu_box_line
+  } >/dev/console 2>&1
+  sync
+  /bin/lmi-reboot-mode "$ACTION" >/tmp/lmi-reboot-mode.log 2>&1 || {
+    log_file reboot_mode /tmp/lmi-reboot-mode.log
+    fail_halt "reboot_mode_failed action=$ACTION"
+  }
+  sleep 10
+  fail_halt "reboot_mode_returned action=$ACTION"
+}
+
+select_root_from_candidates() {
+  COUNT=$(candidate_count)
+  [ -n "$COUNT" ] || COUNT=0
+  [ "$COUNT" -gt 0 ] || return 1
+  ACTION_COUNT=$(maintenance_count)
+  TOTAL_COUNT=$((COUNT + ACTION_COUNT))
+
+  preferred_candidate_index
+  DEFAULT=${PREFERRED_INDEX:-1}
+  log_msg "root_candidates count=$COUNT actions=$ACTION_COUNT default=$DEFAULT"
+
+  if [ "$COUNT" -eq 1 ] || cmdline_has lmi.menu=0 || cmdline_has lmi.nomenu || [ ! -x /bin/lmi-key-wait ]; then
+    SELECTED=$DEFAULT
+  else
+    SELECTED=$(boot_menu_select "$DEFAULT" "$TOTAL_COUNT")
+  fi
+
+  if [ "$SELECTED" -gt "$COUNT" ] 2>/dev/null; then
+    ACTION_INDEX=$((SELECTED - COUNT))
+    ACTION=$(maintenance_key "$ACTION_INDEX" 2>/dev/null || true)
+    [ -n "$ACTION" ] || {
+      log_msg "boot_menu_action_failed selected=$SELECTED count=$COUNT total=$TOTAL_COUNT"
+      return 1
+    }
+    run_menu_action "$ACTION"
+  fi
+
+  set_selected_candidate "$SELECTED" || {
+    log_msg "root_select_failed selected=$SELECTED count=$COUNT default=$DEFAULT"
+    return 1
+  }
+  log_msg "root_selected index=$SELECTED count=$COUNT dev=$ROOT_DEV label=${ROOT_LABEL:-none} fstype=${ROOT_FSTYPE:-auto} subdir=${ROOT_SUBDIR:-.} name=${ROOT_NAME:-unknown}"
+  return 0
+}
+
+mount_selected_root() {
+  [ -n "$ROOT_FSTYPE" ] || ROOT_FSTYPE=$(blkid_field "$ROOT_DEV" TYPE)
+  case "$ROOT_FSTYPE" in
+    ext2|ext3|ext4)
+      mount -t "$ROOT_FSTYPE" -o rw,noatime "$ROOT_DEV" "$NEWROOT" 2>/tmp/mount-root.log
+      ;;
+    btrfs)
+      if [ -n "$ROOT_SUBDIR" ] && [ "$ROOT_SUBDIR" != . ]; then
+        mount -t btrfs -o "rw,noatime,subvol=$ROOT_SUBDIR" "$ROOT_DEV" "$NEWROOT" 2>/tmp/mount-root.log && return 0
+        TOPROOT=/mnt/lmi-root-top
+        mkdir -p "$TOPROOT"
+        umount "$TOPROOT" 2>/dev/null || true
+        if mount -t btrfs -o rw,noatime "$ROOT_DEV" "$TOPROOT" 2>>/tmp/mount-root.log; then
+          mount -o bind "$TOPROOT/$ROOT_SUBDIR" "$NEWROOT" 2>>/tmp/mount-root.log && {
+            umount "$TOPROOT" 2>/dev/null || true
+            return 0
+          }
+          umount "$TOPROOT" 2>/dev/null || true
+        fi
+        return 1
+      fi
+      mount -t btrfs -o rw,noatime "$ROOT_DEV" "$NEWROOT" 2>/tmp/mount-root.log
+      ;;
+    xfs)
+      mount -t xfs -o rw,noatime "$ROOT_DEV" "$NEWROOT" 2>/tmp/mount-root.log
+      ;;
+    *)
+      mount -o rw,noatime "$ROOT_DEV" "$NEWROOT" 2>/tmp/mount-root.log
+      ;;
+  esac
+}
+
 root_candidate_has_label() {
   DEV="$1"
+  [ -n "$ROOT_LABEL" ] || return 1
   [ -b "$DEV" ] || return 1
-  blkid "$DEV" > /tmp/root-candidate.blkid 2>/dev/null || return 1
-  grep -q 'LABEL="ubuntu-rootfs"' /tmp/root-candidate.blkid
+  /bin/lmi-blkid "$DEV" > /tmp/root-candidate.blkid 2>/dev/null || return 1
+  grep -q "LABEL=\"$ROOT_LABEL\"" /tmp/root-candidate.blkid
 }
 
 root_candidate_has_partname() {
@@ -159,10 +857,25 @@ root_candidate_has_partname() {
 }
 
 choose_root_dev() {
-  FOUND=$(findfs LABEL=ubuntu-rootfs 2>/dev/null || true)
-  if [ -n "$FOUND" ] && [ -b "$FOUND" ]; then
-    ROOT_DEV="$FOUND"
+  if [ -n "$ROOT_DEV_HINT" ] && [ -b "$ROOT_DEV_HINT" ]; then
+    ROOT_DEV="$ROOT_DEV_HINT"
     return 0
+  fi
+
+  if [ -n "$ROOT_SPEC" ]; then
+    FOUND=$(/bin/lmi-blkid --findfs "$ROOT_SPEC" 2>/dev/null || true)
+    if [ -n "$FOUND" ] && [ -b "$FOUND" ]; then
+      ROOT_DEV="$FOUND"
+      return 0
+    fi
+  fi
+
+  if [ -n "$ROOT_LABEL" ]; then
+    FOUND=$(/bin/lmi-blkid --findfs "LABEL=$ROOT_LABEL" 2>/dev/null || true)
+    if [ -n "$FOUND" ] && [ -b "$FOUND" ]; then
+      ROOT_DEV="$FOUND"
+      return 0
+    fi
   fi
 
   for DEV in /dev/sda34 /dev/sda35; do
@@ -171,6 +884,8 @@ choose_root_dev() {
       return 0
     fi
   done
+
+  [ "$ROOT_STRICT" = 1 ] && return 1
 
   for DEV in /dev/sda34 /dev/sda35; do
     if root_candidate_has_partname "$DEV"; then
@@ -192,10 +907,15 @@ choose_root_dev() {
 wait_for_root_partition() {
   I=0
   while [ "$I" -lt 60 ]; do
-    ensure_block_node sda 2>/dev/null || true
-    ensure_block_node sda34 2>/dev/null || true
-    ensure_block_node sda35 2>/dev/null || true
+    ensure_all_block_nodes
+    discover_rootfs_candidates
+    if select_root_from_candidates; then
+      return 0
+    fi
     if choose_root_dev; then
+      ROOT_FSTYPE=$(blkid_field "$ROOT_DEV" TYPE)
+      ROOT_SUBDIR=.
+      ROOT_NAME=${ROOT_LABEL:-legacy-rootfs}
       return 0
     fi
     sleep 1
@@ -363,19 +1083,25 @@ if cmdline_has lmi.stage=initramfs-shell; then
   fail_halt "requested_initramfs_shell"
 fi
 
+select_root_policy
+
 log_cmd block_sda ls -l /sys/class/block/sda /sys/class/block/sda34 /sys/class/block/sda35
+log_cmd blkid_bins ls -l /bin/lmi-blkid /bin/blkid /bin/findfs
+log_cmd lmi_blkid_probe /bin/lmi-blkid /dev/sda34 /dev/sda35
 
 wait_for_root_partition || fail_halt "root_partition_timeout"
 log_msg "root_partition_ready dev=$ROOT_DEV"
-log_cmd root_blkid blkid "$ROOT_DEV"
+log_cmd root_blkid /bin/lmi-blkid "$ROOT_DEV"
 configure_wireless_identity
 
-mount -t ext4 -o rw,noatime "$ROOT_DEV" "$NEWROOT" 2>/tmp/mount-root.log || {
+mount_selected_root || {
   log_file mount_root /tmp/mount-root.log
-  fail_halt "mount_root_failed dev=$ROOT_DEV"
+  fail_halt "mount_root_failed dev=$ROOT_DEV fstype=${ROOT_FSTYPE:-auto} subdir=${ROOT_SUBDIR:-.}"
 }
 
-[ -x "$NEWROOT/sbin/init" ] || fail_halt "missing_newroot_sbin_init"
+stage_runtime_firmware
+
+[ -e "$NEWROOT/sbin/init" ] || [ -L "$NEWROOT/sbin/init" ] || fail_halt "missing_newroot_sbin_init"
 
 mkdir -p "$NEWROOT/proc" "$NEWROOT/sys" "$NEWROOT/dev" "$NEWROOT/run" "$NEWROOT/tmp"
 mount --move /proc "$NEWROOT/proc" || fail_halt "move_proc_failed"
