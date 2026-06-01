@@ -58,10 +58,21 @@ fi
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-(
-  cd "$TMP"
-  gzip -dc "$ARCHIVE" | "$CPIO" -id --quiet
-)
+ARCHIVE_LIST="$TMP/archive.list"
+gzip -dc "$ARCHIVE" | "$CPIO" -t --quiet >"$ARCHIVE_LIST"
+
+archive_has() {
+  grep -Fxq "$1" "$ARCHIVE_LIST" || grep -Fxq "./$1" "$ARCHIVE_LIST"
+}
+
+extract_archive_paths() {
+  (
+    cd "$TMP"
+    gzip -dc "$ARCHIVE" | "$CPIO" -id --quiet "$@"
+  )
+}
+
+extract_archive_paths init bin/busybox bin/sh
 
 if [ ! -x "$TMP/init" ]; then
   printf 'archive /init is missing or not executable\n' >&2
@@ -91,6 +102,28 @@ fi
 if [ ! -e "$TMP/bin/sh" ]; then
   printf 'archive /bin/sh is missing\n' >&2
   exit 1
+fi
+
+camera_helpers=0
+for rel in bin/lmi-camera-web-preview.py bin/lmi-isp bin/lmi-uvc-gadget; do
+  if archive_has "$rel"; then
+    camera_helpers=$((camera_helpers + 1))
+  fi
+done
+
+if [ "$camera_helpers" -ne 0 ] && [ "$camera_helpers" -ne 3 ]; then
+  printf 'archive has an incomplete UVC helper set: %s/3 files present\n' "$camera_helpers" >&2
+  exit 1
+fi
+
+if [ "$camera_helpers" -eq 3 ]; then
+  extract_archive_paths bin/lmi-camera-web-preview.py bin/lmi-isp bin/lmi-uvc-gadget
+  for rel in bin/lmi-camera-web-preview.py bin/lmi-isp bin/lmi-uvc-gadget; do
+    if [ ! -x "$TMP/$rel" ]; then
+      printf 'archive /%s is missing or not executable while packaged for UVC demand-start\n' "$rel" >&2
+      exit 1
+    fi
+  done
 fi
 
 printf 'initramfs check passed\n'

@@ -165,6 +165,80 @@ teardown_acm_gadget() {
   log_msg "acm_gadget_unbound"
 }
 
+UVC_DEMAND_UNIT_READY=0
+
+install_uvc_demand_start_unit() {
+  UVC_DEMAND_UNIT_READY=0
+  [ -x /bin/lmi-camera-web-preview.py ] || {
+    log_msg "uvc_demand_skip missing_helper"
+    return 1
+  }
+  [ -x /bin/lmi-isp ] && [ -x /bin/lmi-uvc-gadget ] || {
+    log_msg "uvc_demand_skip missing_binaries"
+    return 1
+  }
+
+  if cmdline_has lmi.uvc=0 || cmdline_has lmi.no_uvc; then
+    log_msg "uvc_demand_skip disabled"
+    return 0
+  fi
+
+  mkdir -p "/run/lmi-camera" "/run/systemd/system/multi-user.target.wants" 2>/tmp/uvc-unit.log || {
+    log_file uvc_demand /tmp/uvc-unit.log
+    return 1
+  }
+  ln -sf /dev/null "/run/systemd/system/lmi-usb-gadget.service" 2>/tmp/uvc-unit.log || {
+    log_file uvc_demand /tmp/uvc-unit.log
+    return 1
+  }
+  log_msg "uvc_demand_masked_rootfs_usb_gadget path=/run/systemd/system/lmi-usb-gadget.service"
+  cp /bin/lmi-camera-web-preview.py "/run/lmi-camera/lmi-camera-web-preview.py" 2>/tmp/uvc-unit.log || {
+    log_file uvc_demand /tmp/uvc-unit.log
+    return 1
+  }
+  cp /bin/lmi-isp "/run/lmi-camera/lmi-isp" 2>/tmp/uvc-unit.log || {
+    log_file uvc_demand /tmp/uvc-unit.log
+    return 1
+  }
+  cp /bin/lmi-uvc-gadget "/run/lmi-camera/lmi-uvc-gadget" 2>/tmp/uvc-unit.log || {
+    log_file uvc_demand /tmp/uvc-unit.log
+    return 1
+  }
+  chmod 0755 \
+    "/run/lmi-camera/lmi-camera-web-preview.py" \
+    "/run/lmi-camera/lmi-isp" \
+    "/run/lmi-camera/lmi-uvc-gadget" 2>/tmp/uvc-unit.log || true
+
+  cat > "/run/systemd/system/lmi-camera-uvc.service" <<'EOF'
+[Unit]
+Description=LMI demand-start UVC camera gadget
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+Conflicts=lmi-usb-gadget.service
+Before=lmi-usb-gadget.service
+ConditionPathExists=/sys/kernel/config/usb_gadget
+ConditionPathExists=/run/lmi-camera/lmi-camera-web-preview.py
+ConditionPathExists=/usr/bin/python3
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /run/lmi-camera/lmi-camera-web-preview.py --isp-sink uvc --isp-engine c --isp-uvc-demand-start --isp-uvc-format mjpeg --mode-index 2 --isp-width 1280 --isp-height 720 --isp-fps-cap 30 --isp-gamma 3.0 --target-luma 85 --isp-ae-clip-target 620 --isp-uvc-mjpeg-quality 95 --isp-uvc-mjpeg-sharpen 0 --isp-uvc-mjpeg-smooth 70 --isp-uvc-mjpeg-area-scale 700 --isp-uvc-mjpeg-scale-mode bayer-area-frac --isp-uvc-max-frame-bytes 1048576 --auto-exposure --isp-max-digital-gain 1024 --isp-max-soft-gain 2.5 --isp-engine-bin /run/lmi-camera/lmi-isp --isp-uvc-feeder-bin /run/lmi-camera/lmi-uvc-gadget --isp-uvc-fifo /run/lmi-camera/lmi-uvc.fifo --isp-uvc-event-fifo /run/lmi-camera/lmi-uvc.events
+Restart=always
+RestartSec=2
+KillSignal=SIGINT
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  ln -sf ../lmi-camera-uvc.service "/run/systemd/system/multi-user.target.wants/lmi-camera-uvc.service" 2>/tmp/uvc-unit.log || {
+    log_file uvc_demand /tmp/uvc-unit.log
+    return 1
+  }
+  UVC_DEMAND_UNIT_READY=1
+  log_msg "uvc_demand_unit_ready path=/run/systemd/system/lmi-camera-uvc.service"
+}
+
 fail_halt() {
   log_msg "FAILED $*"
   log_cmd mounts cat /proc/mounts
@@ -1114,7 +1188,17 @@ stage_runtime_firmware
 
 [ -e "$NEWROOT/sbin/init" ] || [ -L "$NEWROOT/sbin/init" ] || fail_halt "missing_newroot_sbin_init"
 
-teardown_acm_gadget || true
+if install_uvc_demand_start_unit; then
+  log_msg "uvc_demand_install_ok"
+else
+  log_msg "uvc_demand_install_failed"
+fi
+
+if [ "$UVC_DEMAND_UNIT_READY" = 1 ]; then
+  teardown_acm_gadget || true
+else
+  log_msg "acm_gadget_keep reason=uvc_demand_not_ready"
+fi
 
 mkdir -p "$NEWROOT/proc" "$NEWROOT/sys" "$NEWROOT/dev" "$NEWROOT/run" "$NEWROOT/tmp"
 mount --move /proc "$NEWROOT/proc" || fail_halt "move_proc_failed"

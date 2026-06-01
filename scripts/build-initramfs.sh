@@ -16,6 +16,12 @@ BLKID_HELPER=${BLKID_HELPER:-}
 BLKID_CC=${BLKID_CC:-}
 REBOOT_HELPER=${REBOOT_HELPER:-}
 REBOOT_CC=${REBOOT_CC:-}
+LMI_CAMERA_UVC=${LMI_CAMERA_UVC:-auto}
+LMI_KERNEL_REPO=${LMI_KERNEL_REPO:-"$REPO_DIR/../linux-sm8250-xiaomi-lmi"}
+LMI_CAMERA_HELPER=${LMI_CAMERA_HELPER:-"$LMI_KERNEL_REPO/lmi/scripts/lmi-camera-web-preview.py"}
+LMI_CAMERA_ISP=${LMI_CAMERA_ISP:-}
+LMI_CAMERA_UVC_GADGET=${LMI_CAMERA_UVC_GADGET:-}
+LMI_CAMERA_CC=${LMI_CAMERA_CC:-}
 
 need() {
   if printf '%s' "$1" | grep -q /; then
@@ -84,6 +90,32 @@ else
   need "$REBOOT_HELPER"
 fi
 
+case "$LMI_CAMERA_UVC" in
+  1|yes|true|on|auto) ;;
+  0|no|false|off) LMI_CAMERA_UVC=0 ;;
+  *) printf 'invalid LMI_CAMERA_UVC=%s\n' "$LMI_CAMERA_UVC" >&2; exit 2 ;;
+esac
+
+if [ "$LMI_CAMERA_UVC" != 0 ]; then
+  if [ -f "$LMI_CAMERA_HELPER" ]; then
+    :
+  elif [ "$LMI_CAMERA_UVC" = auto ]; then
+    LMI_CAMERA_UVC=0
+  else
+    printf 'missing lmi camera helper: %s\n' "$LMI_CAMERA_HELPER" >&2
+    exit 1
+  fi
+fi
+
+if [ "$LMI_CAMERA_UVC" != 0 ] && { [ -z "$LMI_CAMERA_ISP" ] || [ -z "$LMI_CAMERA_UVC_GADGET" ]; }; then
+  [ -n "$LMI_CAMERA_CC" ] || LMI_CAMERA_CC=${REBOOT_CC:-${BLKID_CC:-${KEYWAIT_CC:-${BTMGMT_CC:-}}}}
+  [ -n "$LMI_CAMERA_CC" ] || LMI_CAMERA_CC=$(find_aarch64_cc || true)
+  [ -n "$LMI_CAMERA_CC" ] || {
+    printf 'missing aarch64 compiler for lmi camera helpers; set LMI_CAMERA_CC or LMI_CAMERA_ISP/LMI_CAMERA_UVC_GADGET\n' >&2
+    exit 1
+  }
+fi
+
 if [ -z "$CPIO" ]; then
   if [ -x "$REPO_DIR/tools/host-cpio/cpio" ]; then
     CPIO="$REPO_DIR/tools/host-cpio/cpio"
@@ -146,7 +178,7 @@ mkdir -p \
 install -m 0755 "$REPO_DIR/init" "$ROOT/init"
 install -m 0755 "$BUSYBOX" "$ROOT/bin/busybox"
 
-for applet in sh mount umount cat echo uname sleep dmesg ls mkdir mknod grep sed awk ps cut head tail printf sync tr date blkid findfs readlink realpath stat df mountpoint setsid cttyhack switch_root chroot losetup reboot poweroff halt true false ip; do
+for applet in sh mount umount cat echo uname sleep dmesg ls mkdir mknod grep sed awk ps cut head tail printf sync tr date blkid findfs readlink realpath stat df mountpoint setsid cttyhack switch_root chroot losetup reboot poweroff halt true false ip cp chmod; do
   ln -sf busybox "$ROOT/bin/$applet"
 done
 
@@ -174,6 +206,20 @@ if [ -n "$REBOOT_HELPER" ]; then
   install -m 0755 "$REBOOT_HELPER" "$ROOT/bin/lmi-reboot-mode"
 else
   "$REBOOT_CC" -Os -static -s -o "$ROOT/bin/lmi-reboot-mode" "$REPO_DIR/tools/lmi-reboot-mode.c"
+fi
+
+if [ "$LMI_CAMERA_UVC" != 0 ]; then
+  install -m 0755 "$LMI_CAMERA_HELPER" "$ROOT/bin/lmi-camera-web-preview.py"
+  if [ -n "$LMI_CAMERA_ISP" ]; then
+    install -m 0755 "$LMI_CAMERA_ISP" "$ROOT/bin/lmi-isp"
+  else
+    "$LMI_CAMERA_CC" -O2 -static -s -o "$ROOT/bin/lmi-isp" "$LMI_KERNEL_REPO/lmi/scripts/lmi-isp.c" -lm
+  fi
+  if [ -n "$LMI_CAMERA_UVC_GADGET" ]; then
+    install -m 0755 "$LMI_CAMERA_UVC_GADGET" "$ROOT/bin/lmi-uvc-gadget"
+  else
+    "$LMI_CAMERA_CC" -O2 -static -s -o "$ROOT/bin/lmi-uvc-gadget" "$LMI_KERNEL_REPO/lmi/scripts/lmi-uvc-gadget.c"
+  fi
 fi
 
 if [ -d "$FIRMWARE_SRC_DIR" ]; then
@@ -223,6 +269,13 @@ fi
   printf 'archive_size='
   wc -c <"$ARCHIVE"
   printf 'firmware_source=%s\n' "$FIRMWARE_SRC_DIR"
+  printf 'lmi_camera_uvc=%s\n' "$LMI_CAMERA_UVC"
+  if [ "$LMI_CAMERA_UVC" != 0 ]; then
+    for REL in bin/lmi-camera-web-preview.py bin/lmi-isp bin/lmi-uvc-gadget; do
+      printf 'camera_helper=%s %s ' "$REL" "$(wc -c <"$ROOT/$REL")"
+      sha256sum "$ROOT/$REL" | cut -d' ' -f1
+    done
+  fi
   if [ -d "$ROOT/lib/firmware" ]; then
     (
       cd "$ROOT/lib/firmware"
