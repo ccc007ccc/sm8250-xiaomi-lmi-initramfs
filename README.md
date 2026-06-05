@@ -47,14 +47,18 @@ out/initramfs-sm8250-xiaomi-lmi.manifest
 
 ## UVC 按需启动支持层
 
-默认 `scripts/build-initramfs.sh` 会在相邻 `linux-sm8250-xiaomi-lmi` 仓库存在时，把 `lmi/scripts/lmi-camera-web-preview.py` 以及静态编译的 `lmi-isp`、`lmi-uvc-gadget` 打进 initramfs。`/init` 在选定 rootfs 后，把这些文件复制到将被 `switch_root` 继承的 `/run/lmi-camera/`，并生成 transient systemd unit：
+默认 `scripts/build-initramfs.sh` 会在相邻 `linux-sm8250-xiaomi-lmi` 仓库存在时，把 Rust `lmi-camera` 运行时（默认 `aarch64-unknown-linux-musl` 静态 binary）以及静态编译的 `lmi-isp`、`lmi-uvc-gadget`、`lmi-venus-enc` 打进 initramfs。`lmi-venus-enc` 只是为手工 H.264/Venus UVC 验证路径预置的桥接 helper；默认开机 unit 仍走已验证的 MJPEG `native-modes`。`/init` 在选定 rootfs 后，把这些文件复制到将被 `switch_root` 继承的 `/run/lmi-camera/`，并生成 transient systemd unit：
 
 ```text
 /run/systemd/system/lmi-camera-uvc.service
 /run/systemd/system/multi-user.target.wants/lmi-camera-uvc.service
 ```
 
-该 unit 依赖 rootfs 自带 `/usr/bin/python3` 和 systemd；它只存在于 `/run` tmpfs，不修改 `/etc/systemd` 或其它持久 rootfs 内容，helper、FIFO、event FIFO、ready file 都放在 `/run/lmi-camera/`。启用时 `/init` 还会在同一个 `/run` tmpfs 里临时 mask rootfs 的旧 `lmi-usb-gadget.service`，并让 UVC unit `Conflicts=`/`Before=` 该旧服务，避免普通 rootfs 的调试 USB gadget 在同一个 UDC 上抢占 UVC；这个 mask 不写入 `/etc/systemd`。只有 transient UVC unit 写入成功后 `/init` 才会解绑早期 ACM gadget，若 staging 失败则保留早期 ACM 作为维护通道而不是留下空 UDC。启动后 UVC gadget 先保持枚举，Windows/host 可看到 `UVC Camera`；OV13B10 media route、`/dev/video3` RAW stream 和 `lmi-isp` 只在 host 应用触发 UVC `STREAMON` 后启动，`STREAMOFF`/`DISCONNECT` 后按 helper 的 idle grace 停止。默认 UVC 档位为 `1280x720@30` MJPEG，quality 78、`max-frame=1048576`，`lmi-isp` 使用 Bayer-aware box averaging 改善 720p 下采样细节。2026-05-31 的实机验证确认开机后 Windows/usbipd 枚举 `1d6b:0102 UVC Camera`，idle 时 SSH 侧只有 Python manager 与 `lmi-uvc-gadget`、无独立 `lmi-isp`；Windows MediaCapture 打开相机后才触发 `STREAMON` 并启动 `/run/lmi-camera/lmi-isp`，关闭后回到 idle 枚举状态；quality 78 fastbox 版本 6 秒录制成功，设备侧约 27.9–29.3fps。
+该 unit 只依赖 rootfs 自带 systemd，不再依赖 `/usr/bin/python3`；它只存在于 `/run` tmpfs，不修改 `/etc/systemd` 或其它持久 rootfs 内容，Rust runtime、C helper、FIFO、event FIFO、ready file 都放在 `/run/lmi-camera/`。启用时 `/init` 还会在同一个 `/run` tmpfs 里临时 mask rootfs 的旧 `lmi-usb-gadget.service`，并让 UVC unit `Conflicts=`/`Before=` 该旧服务，避免普通 rootfs 的调试 USB gadget 在同一个 UDC 上抢占 UVC；这个 mask 不写入 `/etc/systemd`。只有 transient UVC unit 写入成功后 `/init` 才会解绑早期 ACM gadget，若 staging 失败则保留早期 ACM 作为维护通道而不是留下空 UDC。
+
+默认 UVC unit 运行 `lmi-camera run --output uvc --profile native-modes`。host 只会看到 OV13B10 的 6 个原生 MJPEG frame：`4208x3120`、`4160x3120`、`4160x2340`、`2104x1560`、`2080x1170`、`1364x768`。host `COMMIT` 某个 frame 后，Rust demand-start runtime 会切到对应 OV13B10 `mode_index`，把 `/dev/video3` 重新配置为同尺寸真实 RAW `pgAA`，再让用户态 `lmi-isp` 输出同尺寸 MJPEG。默认/public profile 不自动添加 common/downscaled fallback。
+
+启动后 UVC gadget 先保持枚举，Windows/host 可看到 `UVC Camera`；OV13B10 media route、`/dev/video3` RAW stream 和 `lmi-isp` 只在 host 应用触发 UVC `STREAMON` 后启动，`STREAMOFF`/`DISCONNECT` 后按 helper 的 idle grace 停止。这个支持层仍是用户态 software-ISP/UVC 输出，不代表内核已有 VFE processed YUV/RGB，也不会把 `/dev/video3` 伪装成非 RAW 节点。
 
 禁用方式：kernel cmdline 加 `lmi.uvc=0` 或 `lmi.no_uvc`。构建时也可用 `LMI_CAMERA_UVC=0 scripts/build-initramfs.sh` 完全不内嵌相机 helper。
 

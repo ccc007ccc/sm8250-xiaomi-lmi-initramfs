@@ -18,10 +18,15 @@ REBOOT_HELPER=${REBOOT_HELPER:-}
 REBOOT_CC=${REBOOT_CC:-}
 LMI_CAMERA_UVC=${LMI_CAMERA_UVC:-auto}
 LMI_KERNEL_REPO=${LMI_KERNEL_REPO:-"$REPO_DIR/../linux-sm8250-xiaomi-lmi"}
-LMI_CAMERA_HELPER=${LMI_CAMERA_HELPER:-"$LMI_KERNEL_REPO/lmi/scripts/lmi-camera-web-preview.py"}
+LMI_CAMERA_RUNTIME=${LMI_CAMERA_RUNTIME:-}
+LMI_CAMERA_CARGO=${LMI_CAMERA_CARGO:-cargo}
+LMI_CAMERA_RUST_TARGET=${LMI_CAMERA_RUST_TARGET:-aarch64-unknown-linux-musl}
+LMI_CAMERA_RUST_LINKER=${LMI_CAMERA_RUST_LINKER:-}
 LMI_CAMERA_ISP=${LMI_CAMERA_ISP:-}
 LMI_CAMERA_UVC_GADGET=${LMI_CAMERA_UVC_GADGET:-}
+LMI_CAMERA_VENUS_ENC=${LMI_CAMERA_VENUS_ENC:-}
 LMI_CAMERA_CC=${LMI_CAMERA_CC:-}
+LMI_CAMERA_RUNTIME_RESOLVED=
 
 need() {
   if printf '%s' "$1" | grep -q /; then
@@ -97,21 +102,25 @@ case "$LMI_CAMERA_UVC" in
 esac
 
 if [ "$LMI_CAMERA_UVC" != 0 ]; then
-  if [ -f "$LMI_CAMERA_HELPER" ]; then
-    :
+  if [ -n "$LMI_CAMERA_RUNTIME" ]; then
+    need "$LMI_CAMERA_RUNTIME"
+    LMI_CAMERA_RUNTIME_RESOLVED=$LMI_CAMERA_RUNTIME
+  elif [ -f "$LMI_KERNEL_REPO/lmi/camera-rs/Cargo.toml" ]; then
+    need "$LMI_CAMERA_CARGO"
+    LMI_CAMERA_RUNTIME_RESOLVED="$LMI_KERNEL_REPO/lmi/camera-rs/target/$LMI_CAMERA_RUST_TARGET/release/lmi-camera"
   elif [ "$LMI_CAMERA_UVC" = auto ]; then
     LMI_CAMERA_UVC=0
   else
-    printf 'missing lmi camera helper: %s\n' "$LMI_CAMERA_HELPER" >&2
+    printf 'missing lmi camera Rust runtime: %s\n' "$LMI_KERNEL_REPO/lmi/camera-rs/Cargo.toml" >&2
     exit 1
   fi
 fi
 
-if [ "$LMI_CAMERA_UVC" != 0 ] && { [ -z "$LMI_CAMERA_ISP" ] || [ -z "$LMI_CAMERA_UVC_GADGET" ]; }; then
+if [ "$LMI_CAMERA_UVC" != 0 ] && { [ -z "$LMI_CAMERA_ISP" ] || [ -z "$LMI_CAMERA_UVC_GADGET" ] || [ -z "$LMI_CAMERA_VENUS_ENC" ]; }; then
   [ -n "$LMI_CAMERA_CC" ] || LMI_CAMERA_CC=${REBOOT_CC:-${BLKID_CC:-${KEYWAIT_CC:-${BTMGMT_CC:-}}}}
   [ -n "$LMI_CAMERA_CC" ] || LMI_CAMERA_CC=$(find_aarch64_cc || true)
   [ -n "$LMI_CAMERA_CC" ] || {
-    printf 'missing aarch64 compiler for lmi camera helpers; set LMI_CAMERA_CC or LMI_CAMERA_ISP/LMI_CAMERA_UVC_GADGET\n' >&2
+    printf 'missing aarch64 compiler for lmi camera helpers; set LMI_CAMERA_CC or LMI_CAMERA_ISP/LMI_CAMERA_UVC_GADGET/LMI_CAMERA_VENUS_ENC\n' >&2
     exit 1
   }
 fi
@@ -209,7 +218,23 @@ else
 fi
 
 if [ "$LMI_CAMERA_UVC" != 0 ]; then
-  install -m 0755 "$LMI_CAMERA_HELPER" "$ROOT/bin/lmi-camera-web-preview.py"
+  if [ -z "$LMI_CAMERA_RUNTIME" ]; then
+    cargo_env=()
+    cargo_target_env=${LMI_CAMERA_RUST_TARGET^^}
+    cargo_target_env=${cargo_target_env//-/_}
+    if [ -n "$LMI_CAMERA_RUST_LINKER" ]; then
+      cargo_env+=("CARGO_TARGET_${cargo_target_env}_LINKER=$LMI_CAMERA_RUST_LINKER")
+    elif [ "$LMI_CAMERA_RUST_TARGET" = "aarch64-unknown-linux-musl" ]; then
+      cargo_env+=("CARGO_TARGET_${cargo_target_env}_LINKER=rust-lld")
+    elif [ "$LMI_CAMERA_RUST_TARGET" = "aarch64-unknown-linux-gnu" ] && command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+      cargo_env+=("CARGO_TARGET_${cargo_target_env}_LINKER=$(command -v aarch64-linux-gnu-gcc)")
+    fi
+    env "${cargo_env[@]}" "$LMI_CAMERA_CARGO" build \
+      --manifest-path "$LMI_KERNEL_REPO/lmi/camera-rs/Cargo.toml" \
+      --release \
+      --target "$LMI_CAMERA_RUST_TARGET"
+  fi
+  install -m 0755 "$LMI_CAMERA_RUNTIME_RESOLVED" "$ROOT/bin/lmi-camera"
   if [ -n "$LMI_CAMERA_ISP" ]; then
     install -m 0755 "$LMI_CAMERA_ISP" "$ROOT/bin/lmi-isp"
   else
@@ -219,6 +244,11 @@ if [ "$LMI_CAMERA_UVC" != 0 ]; then
     install -m 0755 "$LMI_CAMERA_UVC_GADGET" "$ROOT/bin/lmi-uvc-gadget"
   else
     "$LMI_CAMERA_CC" -O2 -static -s -o "$ROOT/bin/lmi-uvc-gadget" "$LMI_KERNEL_REPO/lmi/scripts/lmi-uvc-gadget.c"
+  fi
+  if [ -n "$LMI_CAMERA_VENUS_ENC" ]; then
+    install -m 0755 "$LMI_CAMERA_VENUS_ENC" "$ROOT/bin/lmi-venus-enc"
+  else
+    "$LMI_CAMERA_CC" -O2 -static -s -o "$ROOT/bin/lmi-venus-enc" "$LMI_KERNEL_REPO/lmi/scripts/lmi-venus-enc.c"
   fi
 fi
 
@@ -271,7 +301,7 @@ fi
   printf 'firmware_source=%s\n' "$FIRMWARE_SRC_DIR"
   printf 'lmi_camera_uvc=%s\n' "$LMI_CAMERA_UVC"
   if [ "$LMI_CAMERA_UVC" != 0 ]; then
-    for REL in bin/lmi-camera-web-preview.py bin/lmi-isp bin/lmi-uvc-gadget; do
+    for REL in bin/lmi-camera bin/lmi-isp bin/lmi-uvc-gadget bin/lmi-venus-enc; do
       printf 'camera_helper=%s %s ' "$REL" "$(wc -c <"$ROOT/$REL")"
       sha256sum "$ROOT/$REL" | cut -d' ' -f1
     done

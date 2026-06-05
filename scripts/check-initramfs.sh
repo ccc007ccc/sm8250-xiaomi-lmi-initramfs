@@ -105,20 +105,30 @@ if [ ! -e "$TMP/bin/sh" ]; then
 fi
 
 camera_helpers=0
-for rel in bin/lmi-camera-web-preview.py bin/lmi-isp bin/lmi-uvc-gadget; do
+for rel in bin/lmi-camera bin/lmi-isp bin/lmi-uvc-gadget bin/lmi-venus-enc; do
   if archive_has "$rel"; then
     camera_helpers=$((camera_helpers + 1))
   fi
 done
 
-if [ "$camera_helpers" -ne 0 ] && [ "$camera_helpers" -ne 3 ]; then
-  printf 'archive has an incomplete UVC helper set: %s/3 files present\n' "$camera_helpers" >&2
+if archive_has bin/lmi-camera-web-preview.py; then
+  printf 'archive still contains removed production Python camera helper: bin/lmi-camera-web-preview.py\n' >&2
   exit 1
 fi
 
-if [ "$camera_helpers" -eq 3 ]; then
-  extract_archive_paths bin/lmi-camera-web-preview.py bin/lmi-isp bin/lmi-uvc-gadget
-  for rel in bin/lmi-camera-web-preview.py bin/lmi-isp bin/lmi-uvc-gadget; do
+if grep -Fq '/usr/bin/python3' "$REPO_DIR/init" || grep -Fq 'lmi-camera-web-preview.py' "$REPO_DIR/init"; then
+  printf 'init still references Python production camera path\n' >&2
+  exit 1
+fi
+
+if [ "$camera_helpers" -ne 0 ] && [ "$camera_helpers" -ne 4 ]; then
+  printf 'archive has an incomplete UVC helper set: %s/4 files present\n' "$camera_helpers" >&2
+  exit 1
+fi
+
+if [ "$camera_helpers" -eq 4 ]; then
+  extract_archive_paths bin/lmi-camera bin/lmi-isp bin/lmi-uvc-gadget bin/lmi-venus-enc
+  for rel in bin/lmi-camera bin/lmi-isp bin/lmi-uvc-gadget bin/lmi-venus-enc; do
     if [ ! -x "$TMP/$rel" ]; then
       printf 'archive /%s is missing or not executable while packaged for UVC demand-start\n' "$rel" >&2
       exit 1

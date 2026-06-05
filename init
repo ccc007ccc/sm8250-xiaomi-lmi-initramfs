@@ -169,11 +169,11 @@ UVC_DEMAND_UNIT_READY=0
 
 install_uvc_demand_start_unit() {
   UVC_DEMAND_UNIT_READY=0
-  [ -x /bin/lmi-camera-web-preview.py ] || {
-    log_msg "uvc_demand_skip missing_helper"
+  [ -x /bin/lmi-camera ] || {
+    log_msg "uvc_demand_skip missing_runtime"
     return 1
   }
-  [ -x /bin/lmi-isp ] && [ -x /bin/lmi-uvc-gadget ] || {
+  [ -x /bin/lmi-isp ] && [ -x /bin/lmi-uvc-gadget ] && [ -x /bin/lmi-venus-enc ] || {
     log_msg "uvc_demand_skip missing_binaries"
     return 1
   }
@@ -192,7 +192,7 @@ install_uvc_demand_start_unit() {
     return 1
   }
   log_msg "uvc_demand_masked_rootfs_usb_gadget path=/run/systemd/system/lmi-usb-gadget.service"
-  cp /bin/lmi-camera-web-preview.py "/run/lmi-camera/lmi-camera-web-preview.py" 2>/tmp/uvc-unit.log || {
+  cp /bin/lmi-camera "/run/lmi-camera/lmi-camera" 2>/tmp/uvc-unit.log || {
     log_file uvc_demand /tmp/uvc-unit.log
     return 1
   }
@@ -204,10 +204,15 @@ install_uvc_demand_start_unit() {
     log_file uvc_demand /tmp/uvc-unit.log
     return 1
   }
+  cp /bin/lmi-venus-enc "/run/lmi-camera/lmi-venus-enc" 2>/tmp/uvc-unit.log || {
+    log_file uvc_demand /tmp/uvc-unit.log
+    return 1
+  }
   chmod 0755 \
-    "/run/lmi-camera/lmi-camera-web-preview.py" \
+    "/run/lmi-camera/lmi-camera" \
     "/run/lmi-camera/lmi-isp" \
-    "/run/lmi-camera/lmi-uvc-gadget" 2>/tmp/uvc-unit.log || true
+    "/run/lmi-camera/lmi-uvc-gadget" \
+    "/run/lmi-camera/lmi-venus-enc" 2>/tmp/uvc-unit.log || true
 
   cat > "/run/systemd/system/lmi-camera-uvc.service" <<'EOF'
 [Unit]
@@ -217,12 +222,11 @@ Wants=systemd-udev-settle.service
 Conflicts=lmi-usb-gadget.service
 Before=lmi-usb-gadget.service
 ConditionPathExists=/sys/kernel/config/usb_gadget
-ConditionPathExists=/run/lmi-camera/lmi-camera-web-preview.py
-ConditionPathExists=/usr/bin/python3
+ConditionPathExists=/run/lmi-camera/lmi-camera
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /run/lmi-camera/lmi-camera-web-preview.py --isp-sink uvc --isp-engine c --isp-uvc-demand-start --isp-uvc-format mjpeg --mode-index 2 --isp-width 1280 --isp-height 720 --isp-fps-cap 30 --isp-gamma 3.0 --target-luma 85 --isp-ae-clip-target 620 --isp-uvc-mjpeg-quality 95 --isp-uvc-mjpeg-sharpen 0 --isp-uvc-mjpeg-smooth 70 --isp-uvc-mjpeg-area-scale 700 --isp-uvc-mjpeg-scale-mode bayer-area-frac --isp-uvc-max-frame-bytes 1048576 --auto-exposure --isp-max-digital-gain 1024 --isp-max-soft-gain 2.5 --isp-engine-bin /run/lmi-camera/lmi-isp --isp-uvc-feeder-bin /run/lmi-camera/lmi-uvc-gadget --isp-uvc-fifo /run/lmi-camera/lmi-uvc.fifo --isp-uvc-event-fifo /run/lmi-camera/lmi-uvc.events
+ExecStart=/run/lmi-camera/lmi-camera run --output uvc --profile native-modes --isp-bin /run/lmi-camera/lmi-isp --uvc-feeder-bin /run/lmi-camera/lmi-uvc-gadget --uvc-fifo /run/lmi-camera/lmi-uvc.fifo --uvc-event-fifo /run/lmi-camera/lmi-uvc.events --uvc-no-restore-prev-gadget
 Restart=always
 RestartSec=2
 KillSignal=SIGINT
